@@ -1411,7 +1411,36 @@ func metricsOf(f *Font, style Style) lineMetrics {
 	return m
 }
 
+// layout lays out p. A font whose features substitute the box of a missing
+// glyph for characters it has, as the tnum of some converted fonts does for
+// every digit, draws them without the features.
 func (s *System) layout(p Params) *cached {
+	c := s.layoutOnce(p)
+	if n := missingGlyphs(&c.layout); n > 0 && p.Style.Features != "" {
+		plain := p
+		plain.Style.Features = ""
+		if d := s.layoutOnce(plain); missingGlyphs(&d.layout) < n {
+			d.layout.Params = p
+			return d
+		}
+	}
+	return c
+}
+
+// missingGlyphs counts the glyphs of l that are .notdef, glyph 0.
+func missingGlyphs(l *Layout) int {
+	n := 0
+	for i := range l.Lines {
+		for j := range l.Lines[i].Glyphs {
+			if g := &l.Lines[i].Glyphs[j]; g.ID == 0 && g.Font != nil {
+				n++
+			}
+		}
+	}
+	return n
+}
+
+func (s *System) layoutOnce(p Params) *cached {
 	s.made++
 	s.engine().resetScratch()
 	m := metricsOf(s.font(p.Style), p.Style)
