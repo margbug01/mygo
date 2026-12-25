@@ -85,3 +85,26 @@ func TestDWriteEmojiPresentationSequencesDrawInColor(t *testing.T) {
 		}
 	}
 }
+
+func TestLightenMergesOffsetBitmaps(t *testing.T) {
+	a := bitmap{left: 1, top: 2, w: 2, h: 1, pix: []byte{100, 200}}
+	b := bitmap{left: 2, top: 2, w: 2, h: 2, pix: []byte{150, 50, 10, 250}}
+	got := lighten(a, b)
+	if got.left != 1 || got.top != 2 || got.w != 3 || got.h != 2 {
+		t.Fatalf("bounds = (%d,%d %dx%d), want (1,2 3x2)", got.left, got.top, got.w, got.h)
+	}
+	want := []byte{100, 200, 50, 0, 10, 250}
+	if !slices.Equal(got.pix, want) {
+		t.Errorf("pix = %v, want %v", got.pix, want)
+	}
+	if empty := lighten(bitmap{}, a); !slices.Equal(empty.pix, a.pix) {
+		t.Errorf("lighten(empty, a) = %v, want %v", empty.pix, a.pix)
+	}
+	// Subpixel (4 bytes/pixel) union keeps per-channel maxima.
+	sa := bitmap{left: 0, top: 0, w: 1, h: 1, subpixel: true, pix: []byte{10, 200, 30, 255}}
+	sb := bitmap{left: 0, top: 0, w: 1, h: 1, subpixel: true, pix: []byte{80, 100, 90, 255}}
+	sg := lighten(sa, sb)
+	if want := []byte{80, 200, 90, 255}; !slices.Equal(sg.pix, want) {
+		t.Errorf("subpixel pix = %v, want %v", sg.pix, want)
+	}
+}
