@@ -993,6 +993,17 @@ func (e *gstEngine) SetVolume(v float64) {
 	setProperty(e.pipe, "volume", gTypeDouble, func(g *gValue) { gValueSetDouble(g, v) })
 }
 
+func (e *gstEngine) setVolumeBoost(gain float64) {
+	gain = min(max(gain, 0), 10)
+	e.mu.Lock()
+	closed, pipe := e.closed, e.pipe
+	e.mu.Unlock()
+	if closed || pipe == 0 {
+		return
+	}
+	setProperty(pipe, "volume", gTypeDouble, func(g *gValue) { gValueSetDouble(g, gain) })
+}
+
 func (e *gstEngine) SetMuted(m bool) {
 	setProperty(e.pipe, "mute", gTypeBoolean, func(g *gValue) { gValueSetBoolean(g, m) })
 }
@@ -1012,6 +1023,7 @@ func (e *gstEngine) Close() error {
 	e.mu.Unlock()
 	if p != nil {
 		unseenPlayers.Delete(p)
+		volumeBoosters.Delete(p)
 	}
 	close(e.quit)
 	if gstBusSetFlushing != nil && e.bus != 0 {
