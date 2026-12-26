@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/egoist/mygo/internal/media"
 	"github.com/egoist/mygo/internal/scene"
+	"github.com/egoist/mygo/ui"
 )
 
 // On Linux, GStreamer plays the video: a playbin, which demuxes, decodes
@@ -276,6 +278,8 @@ func (e *gstEngine) downloads() {
 	setProperty(e.pipe, "ring-buffer-max-size", gTypeUint64, func(v *gValue) { gValueSetUint64(v, downloadRing) })
 }
 
+const gstUnseenGrace = 2 * time.Second
+
 // gstEngine plays a video with a playbin.
 type gstEngine struct {
 	pipe, sink, bus uintptr
@@ -284,6 +288,9 @@ type gstEngine struct {
 	memfd int
 	quit  chan struct{}
 	done  sync.WaitGroup
+
+	pulled  atomic.Int64
+	dormant atomic.Bool
 
 	mu sync.Mutex
 	// ring are the frames copied out of the samples: shown is the one
@@ -298,6 +305,8 @@ type gstEngine struct {
 	state          media.State
 	err            error
 	wake           func()
+	player         *ui.VideoPlayer
+	onDormant      func()
 	wantPlay, loop bool
 	// percent is how full a stream's buffer is, below 100 while it
 	// waits for data.
@@ -409,6 +418,14 @@ func (e *gstEngine) pull() {
 		case <-e.quit:
 			return
 		default:
+		}
+		if e.checkUnseen() {
+			select {
+			case <-e.quit:
+				return
+			case <-time.After(50 * time.Millisecond):
+			}
+			continue
 		}
 		s := gstAppSinkTryPullSample(e.sink, uint64(20*time.Millisecond))
 		if s == 0 && gstAppSinkIsEOS(e.sink) {
@@ -763,6 +780,41 @@ func (e *gstEngine) setState(state int32) {
 	}
 }
 
+func (e *gstEngine) bindPlayer(p *ui.VideoPlayer) {
+	e.mu.Lock()
+	e.player = p
+	e.mu.Unlock()
+}
+
+func (e *gstEngine) unseenNow() bool {
+	return e.dormant.Load()
+}
+
+func (e *gstEngine) setOnUnseen(fn func()) {
+	e.mu.Lock()
+	e.onDormant = fn
+	e.mu.Unlock()
+}
+
+func (e *gstEngine) checkUnseen() bool {
+	e.mu.Lock()
+	playing := e.playing && e.wantPlay && e.prerolled && !e.closed
+	onDormant := e.onDormant
+	e.mu.Unlock()
+	if !playing {
+		e.dormant.Store(false)
+		return false
+	}
+	last := e.pulled.Load()
+	if last > 0 && time.Since(time.Unix(0, last)) >= gstUnseenGrace {
+		if e.dormant.CompareAndSwap(false, true) && onDormant != nil {
+			go onDormant()
+		}
+		return true
+	}
+	return false
+}
+
 func (e *gstEngine) SetWake(wake func()) {
 	e.mu.Lock()
 	e.wake = wake
@@ -770,6 +822,8 @@ func (e *gstEngine) SetWake(wake func()) {
 }
 
 func (e *gstEngine) Frame(time.Time) (media.Picture, bool, bool) {
+	e.pulled.Store(time.Now().UnixNano())
+	e.dormant.Store(false)
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.latest < 0 {
@@ -828,6 +882,9 @@ func (e *gstEngine) Position() time.Duration {
 func (e *gstEngine) Play() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.pulled.Load() == 0 {
+		e.pulled.Store(time.Now().UnixNano())
+	}
 	e.wantPlay = true
 	if e.state == media.Ended {
 		e.state = media.Ready
@@ -914,7 +971,13 @@ func (e *gstEngine) Close() error {
 	}
 	e.closed = true
 	e.wake = nil
+	p := e.player
+	e.player = nil
+	e.onDormant = nil
 	e.mu.Unlock()
+	if p != nil {
+		unseenPlayers.Delete(p)
+	}
 	close(e.quit)
 	e.done.Wait()
 	gstElementSetState(e.pipe, gstStateNull)
