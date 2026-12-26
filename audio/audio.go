@@ -13,9 +13,12 @@
 // audio/mp3 for MP3, which register themselves as image's formats do.
 //
 // The output opens when something first plays and closes a few seconds
-// after everything stopped. Where no output can open, players still play
-// on time, unheard, and Err says why. Every function and method is safe
-// to call from any goroutine.
+// after everything stopped. It plays at the rate of the voice that starts
+// it, so that a sound of 44.1 kHz is not resampled to 48 kHz first, and
+// an app that plays music and effects marks the music primary
+// (Player.SetPrimary). Where no output can open, players still play on
+// time, unheard, and Err says why. Every function and method is safe to
+// call from any goroutine.
 package audio
 
 import (
@@ -30,7 +33,8 @@ import (
 	"time"
 )
 
-// The output's format: every player is resampled to it.
+// The output's format: it plays at this rate when no voice asks for
+// another, and every player is resampled to it.
 const (
 	sampleRate = 48000
 	channels   = 2
@@ -69,8 +73,10 @@ var (
 
 // RegisterFormat registers a format for DecodeSound, OpenStream and
 // NewDecoder: magic is the start of its files, where '?' matches any
-// byte, and open returns a decoder reading r from its start. A package
-// for a format calls it in its init function.
+// byte, and open returns a decoder reading r from its start. A file that
+// starts with an ID3 tag is of the format its bytes after the tag match,
+// and its decoder reads it from the tag. A package for a format calls it
+// in its init function.
 func RegisterFormat(name, magic string, open func(r io.ReadSeeker) (Decoder, error)) {
 	formatsMu.Lock()
 	defer formatsMu.Unlock()
@@ -98,10 +104,19 @@ func NewDecoder(r io.ReadSeeker) (Decoder, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
-	var head [16]byte
+	var head, after [16]byte
 	n, err := io.ReadFull(r, head[:])
 	if err != nil && err != io.ErrUnexpectedEOF {
 		return nil, "", err
+	}
+	// An ID3 tag first, as MP3s have and some FLAC and AAC files too: the
+	// format is what follows it.
+	m := 0
+	if n >= 10 && string(head[:3]) == "ID3" {
+		size := int64(head[6]&0x7f)<<21 | int64(head[7]&0x7f)<<14 | int64(head[8]&0x7f)<<7 | int64(head[9]&0x7f)
+		if _, err := r.Seek(start+10+size, io.SeekStart); err == nil {
+			m, _ = io.ReadFull(r, after[:])
+		}
 	}
 	if _, err := r.Seek(start, io.SeekStart); err != nil {
 		return nil, "", err
@@ -109,13 +124,15 @@ func NewDecoder(r io.ReadSeeker) (Decoder, string, error) {
 	formatsMu.Lock()
 	fs := formats
 	formatsMu.Unlock()
-	for _, f := range fs {
-		if match(f.magic, head[:n]) {
-			d, err := f.open(r)
-			if err != nil {
-				return nil, f.name, err
+	for _, b := range [][]byte{after[:m], head[:n]} {
+		for _, f := range fs {
+			if len(b) > 0 && match(f.magic, b) {
+				d, err := f.open(r)
+				if err != nil {
+					return nil, f.name, err
+				}
+				return d, f.name, nil
 			}
-			return d, f.name, nil
 		}
 	}
 	return nil, "", ErrFormat
@@ -138,6 +155,11 @@ func DecodeSound(data []byte) (*Sound, error) {
 	return ReadSound(d)
 }
 
+// reserveFrames is the most frames ReadSound reserves from a decoder's
+// Len, six minutes at 44.1 kHz: a header can say any length, and a longer
+// sound grows as it is decoded.
+const reserveFrames = 1 << 24
+
 // ReadSound decodes everything d has into memory.
 func ReadSound(d Decoder) (*Sound, error) {
 	ch := d.Channels()
@@ -147,7 +169,7 @@ func ReadSound(d Decoder) (*Sound, error) {
 	keep := min(ch, 2)
 	var samples []float32
 	if n := d.Len(); n > 0 {
-		samples = make([]float32, 0, n*int64(keep))
+		samples = make([]float32, 0, min(n, reserveFrames)*int64(keep))
 	}
 	buf := make([]float32, 4096/ch*ch)
 	for {
@@ -275,7 +297,7 @@ func (p *Player) Play() {
 		return
 	}
 	if v.ended() {
-		v.src.seek(0)
+		v.src.seek(0, false)
 		v.reset(0)
 	}
 	v.playing = true
@@ -283,7 +305,7 @@ func (p *Player) Play() {
 		// A sound starting at its start starts at once; one resuming in
 		// the middle fades in, as one pausing fades out, without a click.
 		// One still fading out ramps back from where it is.
-		v.snap = v.idx+3 <= 0
+		v.snap = v.head <= 0
 		v.fadeIn = !v.snap
 		v.active = true
 		voices = append(voices, v)
@@ -307,7 +329,7 @@ func (p *Player) Stop() {
 		return
 	}
 	v.playing = false
-	v.src.seek(0)
+	v.src.seek(0, false)
 	v.reset(0)
 }
 
@@ -326,8 +348,9 @@ type endListener struct {
 }
 
 // OnEnd calls fn on a goroutine of its own each time the player plays to
-// its end, which a looping player never does, as a playlist plays the
-// next track then. off removes it.
+// its end, including when a stream decoder reports an error. A looping
+// player never ends. Check Err in fn to distinguish an error from a clean
+// end. off removes it.
 func (p *Player) OnEnd(fn func()) (off func()) {
 	mu.Lock()
 	defer mu.Unlock()
@@ -342,6 +365,19 @@ func (p *Player) OnEnd(fn func()) (off func()) {
 	}
 }
 
+// Err reports the first non-io.EOF error from a stream's decoder, or nil when
+// it ended cleanly. A sound player always returns nil. OnEnd still calls its
+// listeners after a decoder error, so they can check Err to distinguish an
+// error from a clean end. A successful Seek clears a stream error.
+func (p *Player) Err() error {
+	mu.Lock()
+	defer mu.Unlock()
+	if s, ok := p.v.src.(interface{ err() error }); ok {
+		return s.err()
+	}
+	return nil
+}
+
 // Seek moves the player to t from the start.
 func (p *Player) Seek(t time.Duration) {
 	mu.Lock()
@@ -354,7 +390,7 @@ func (p *Player) Seek(t time.Duration) {
 	if v.length >= 0 {
 		f = min(f, v.length)
 	}
-	v.src.seek(f)
+	v.src.seek(f, true)
 	v.reset(f)
 }
 
@@ -456,6 +492,34 @@ func (p *Player) PreservesPitch() bool {
 	mu.Lock()
 	defer mu.Unlock()
 	return p.v.pitch
+}
+
+// SetPrimary sets whether the output follows this player's rate: it opens
+// the system's output at the rate the player plays at, and opens it again
+// when the rate changes, which drops what it held. An app that plays
+// music and effects marks the music primary, so that the output takes the
+// music's rate and the effects are mixed into it. The last player marked
+// primary is the one that counts.
+func (p *Player) SetPrimary(on bool) *Player {
+	mu.Lock()
+	defer mu.Unlock()
+	if p.v.closed {
+		return p
+	}
+	if on {
+		p.v.primary = true
+		p.v.primaryAt = nextPrimary()
+	} else {
+		p.v.primary = false
+	}
+	return p
+}
+
+// Primary reports whether the output follows this player's rate.
+func (p *Player) Primary() bool {
+	mu.Lock()
+	defer mu.Unlock()
+	return p.v.primary
 }
 
 // SetLoop sets whether the player starts again from the start when it

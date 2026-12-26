@@ -67,6 +67,19 @@ type AccessNode struct {
 	// all they are, whether or not the others are built, and the list how
 	// many rows it has.
 	PosInSet, SetSize int
+	// RowCount and ColCount are how many rows and columns a table, a grid
+	// or a tree grid has, built or not, as ARIA's aria-rowcount and
+	// aria-colcount; RowIndex and ColIndex are the place of a row or a
+	// cell among them, from 1, header rows counted (aria-rowindex,
+	// aria-colindex). 0 when the app gives none: a row's PosInSet and its
+	// table's SetSize then tell its place, and the rows and cells built
+	// the rest.
+	RowCount, ColCount, RowIndex, ColIndex int
+	// RowSpan and ColSpan are how many rows and columns of its table a
+	// cell covers, as ARIA's aria-rowspan and aria-colspan: 0 for one.
+	// The cell after one spanning columns in its row is in the column
+	// after those it covers.
+	RowSpan, ColSpan int
 	// Actions are the actions the element takes in AccessAction events.
 	Actions AccessActions
 	// RoleDescription is what screen readers read for the element's role
@@ -77,6 +90,12 @@ type AccessNode struct {
 	// element controls, as the region a disclosure button opens: ARIA's
 	// aria-controls.
 	Controls []uint64
+	// DescribedBy are the IDs of the nodes whose text describes the
+	// element, as a hint below a field, which Description holds: ARIA's
+	// aria-describedby. ErrorMessage are those of the nodes holding the
+	// message of an element that is AccessInvalid, whose text Description
+	// starts with: ARIA's aria-errormessage, given only while invalid.
+	DescribedBy, ErrorMessage []uint64
 	// HasPopup is the kind of popup the element opens, as ARIA's
 	// aria-haspopup.
 	HasPopup AccessPopup
@@ -89,6 +108,27 @@ type AccessNode struct {
 	// screen readers read as bold, italic, links and headings. Runes no
 	// run holds take the text's default font. Empty for plain text.
 	TextRuns []AccessTextRun
+	// LineBoxes are where the lines of a text field's Value in view
+	// show, as a code editor lays them out, in the order of the lines:
+	// assistive technology finds where a range of the text is by them
+	// (RangeBounds). Empty for a field that gives none, whose
+	// Bounds then stand for any range.
+	LineBoxes []AccessLineBox
+}
+
+// AccessLineBox is where a line of the Value of a text field shows
+// (AccessNode.LineBoxes).
+type AccessLineBox struct {
+	// Line is the line's index in Value, from 0: how many line feeds come
+	// before it.
+	Line int
+	// Count is how many lines from Line the box holds, 0 for one: a run
+	// of lines collapsed under one row, as the unchanged lines a diff's
+	// separator stands for, or those of a fold.
+	Count int
+	// Bounds is its box, all of its rows when it wraps, in DIPs relative
+	// to the surface, as the node's Bounds.
+	Bounds RectF
 }
 
 // AccessTextRun is a run of the Value of a text field with formats of its
@@ -205,7 +245,37 @@ const (
 	// or a document, as a breadcrumb trail or a navigation bar: ARIA's
 	// navigation.
 	RoleNavigation
+	// RoleGrid is a table whose cells take the focus and the arrow keys,
+	// as a spreadsheet's, and RoleTreeGrid one whose rows open and close
+	// as a tree's items do: ARIA's grid and treegrid. Their rows and
+	// cells are RoleRow, RoleCell and RoleColumnHeader, as a table's.
+	RoleGrid
+	RoleTreeGrid
+	// RoleDeletion and RoleInsertion hold content removed from or added
+	// to a document, as the lines of a diff or a price struck out:
+	// ARIA's deletion and insertion, HTML's del and ins.
+	RoleDeletion
+	RoleInsertion
+	// RoleTabPanel holds the content of a tab, which labels it and
+	// points to it (Controls): ARIA's tabpanel.
+	RoleTabPanel
+	// RoleMain, RoleBanner, RoleContentInfo and RoleComplementary are
+	// landmarks: ARIA's main, banner, contentinfo and complementary,
+	// HTML's main, a page's header, a page's footer and aside.
+	RoleMain
+	RoleBanner
+	RoleContentInfo
+	RoleComplementary
+	// RoleForm is the landmark of a form, ARIA's form, HTML's form: a
+	// landmark only with a name, a group without one.
+	RoleForm
 )
+
+// Tabular reports whether nodes of a role hold rows of cells: tables,
+// grids and tree grids.
+func (r AccessRole) Tabular() bool {
+	return r == RoleTable || r == RoleGrid || r == RoleTreeGrid
+}
 
 // Ranged reports whether nodes of a role have a value in a range (Min,
 // Max and Now).
@@ -249,8 +319,8 @@ const (
 	// AccessOffscreen is set on elements built but out of view, as the
 	// rows a list builds beyond its edges.
 	AccessOffscreen
-	// AccessMultiselectable is set on a list or a table whose user
-	// chooses several rows.
+	// AccessMultiselectable is set on a list, a table, a grid or a tree
+	// whose user chooses several rows (aria-multiselectable).
 	AccessMultiselectable
 	// AccessSegment is set on the segments of a segmented control or a
 	// group of toggles, as AppKit's subrole AXSegment says.
@@ -267,7 +337,9 @@ const (
 	// AccessExpandable is set on an item of a tree with children, which
 	// AccessExpanded shows.
 	AccessExpandable
-	// AccessVertical is set on a slider going up.
+	// AccessVertical is set on a slider going up, a separator running up
+	// and down, and an element the app says runs up and down, as ARIA's
+	// aria-orientation="vertical".
 	AccessVertical
 	// AccessBusy is set on an element whose content is about to change,
 	// as a region loading, which assistive technology waits for before
@@ -276,6 +348,11 @@ const (
 	// AccessSortOther is set on the header of the column a table's rows
 	// are sorted by in an order neither ascending nor descending.
 	AccessSortOther
+	// AccessHorizontal is set on an element the app says runs across, as
+	// ARIA's aria-orientation="horizontal". A slider or a separator that
+	// is neither AccessVertical nor AccessHorizontal runs across; other
+	// elements then have no orientation.
+	AccessHorizontal
 )
 
 // AccessPopup is the kind of popup an element opens, as ARIA's

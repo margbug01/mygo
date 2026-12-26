@@ -1,4 +1,4 @@
-//go:build darwin
+//go:build darwin && !ios
 
 package darwin
 
@@ -45,9 +45,9 @@ type accessElement struct {
 	linked      []id
 	// cellRow says a row is chosen as it holds a chosen cell, and at
 	// where a cell is in its table, its row and column from 1, 0 where
-	// unknown.
+	// unknown, and how many rows and columns it covers.
 	cellRow bool
-	at      [2]int
+	at      [4]int
 	// headers are the column headers of a table, and header that of a
 	// cell's column (AXColumnHeaderUIElements).
 	headers []uint64
@@ -91,6 +91,26 @@ func announce(app id, text string, alert bool) {
 	}
 	send(info, "setObject:forKey:", uintptr(nsNumberInt(priority)), uintptr(nsString("AXPriorityKey")))
 	purego.SyscallN(postAccessInfo, uintptr(app), uintptr(nsString("AXAnnouncementRequested")), uintptr(info))
+}
+
+// postSelectionChange tells VoiceOver that the selection of the text
+// field obj moved, and how (AXSelectedTextChanged with WebKit's keys):
+// without them VoiceOver reads the line the caret went to only once it
+// polls the field, a second or so later.
+func postSelectionChange(obj id, c platform.TextSelectionChange) {
+	if obj == 0 {
+		return
+	}
+	info := send(class("NSMutableDictionary"), "dictionary")
+	for _, kv := range []struct {
+		key   string
+		value int
+	}{{"AXTextStateChangeType", c.Type}, {"AXTextSelectionDirection", c.Direction}, {"AXTextSelectionGranularity", c.Granularity}} {
+		send(info, "setObject:forKey:", uintptr(nsNumberInt(kv.value)), uintptr(nsString(kv.key)))
+	}
+	send(info, "setObject:forKey:", uintptr(nsBool(false)), uintptr(nsString("AXTextSelectionChangedFocus")))
+	send(info, "setObject:forKey:", uintptr(obj), uintptr(nsString("AXTextChangeElement")))
+	purego.SyscallN(postAccessInfo, uintptr(obj), uintptr(nsString("AXSelectedTextChanged")), uintptr(info))
 }
 
 // accessRoles are the roles and subroles of node roles.
@@ -144,6 +164,12 @@ var accessRoles = map[platform.AccessRole][2]string{
 	platform.RoleNavigation: {"AXGroup", "AXLandmarkNavigation"},
 	platform.RoleRegion:     {"AXGroup", "AXLandmarkRegion"},
 	platform.RoleSearch:     {"AXGroup", "AXLandmarkSearch"},
+	// The other landmarks, as WebKit's.
+	platform.RoleMain:          {"AXGroup", "AXLandmarkMain"},
+	platform.RoleBanner:        {"AXGroup", "AXLandmarkBanner"},
+	platform.RoleContentInfo:   {"AXGroup", "AXLandmarkContentInfo"},
+	platform.RoleComplementary: {"AXGroup", "AXLandmarkComplementary"},
+	platform.RoleForm:          {"AXGroup", "AXLandmarkForm"},
 	// An article, as WebKit's.
 	platform.RoleArticle: {"AXGroup", "AXDocumentArticle"},
 	// Live regions, as WebKit's, and a rule, as WebKit's separator.
@@ -152,6 +178,33 @@ var accessRoles = map[platform.AccessRole][2]string{
 	platform.RoleAlert:     {"AXGroup", "AXApplicationAlert"},
 	platform.RoleSeparator: {"AXSplitter", ""},
 	platform.RoleRowHeader: {"AXCell", ""},
+	// Grids and tree grids are tables, as WebKit's.
+	platform.RoleGrid:     {"AXTable", ""},
+	platform.RoleTreeGrid: {"AXTable", ""},
+	// Content removed and added, as WebKit's del and ins.
+	platform.RoleDeletion:  {"AXGroup", "AXDeleteStyleGroup"},
+	platform.RoleInsertion: {"AXGroup", "AXInsertStyleGroup"},
+	// A tab panel is a group, which its role description names.
+	platform.RoleTabPanel: {"AXGroup", ""},
+}
+
+// orientation returns the NSAccessibilityOrientation of a node, as
+// aria-orientation: Vertical (1) or Horizontal (2) where the node says,
+// else Horizontal for a slider or a rule, Unknown (0) for others.
+func orientation(n platform.AccessNode) int {
+	switch {
+	case n.States&platform.AccessVertical != 0:
+		return 1
+	case n.States&platform.AccessHorizontal != 0, n.Role == platform.RoleSlider || n.Role == platform.RoleSeparator:
+		return 2
+	}
+	return 0
+}
+
+// errorMessages reports whether a node points at the elements holding its
+// error (AXErrorMessageElements, aria-errormessage): only while invalid.
+func errorMessages(n platform.AccessNode) bool {
+	return len(n.ErrorMessage) > 0 && n.States&platform.AccessInvalid != 0
 }
 
 // menuItem reports whether nodes of a role are items of a menu.
@@ -197,32 +250,104 @@ func cell(r platform.AccessRole) bool {
 
 // placeCells tells the cells of a table's row where they are, the row
 // from 1 or 0 for its header, as NSTableView's cells say
-// (AXRowIndexRange, AXColumnIndexRange), and the header of their column
-// among headers, and reports whether one of them is chosen.
+// (AXRowIndexRange, AXColumnIndexRange), the ranges as long as the rows
+// and columns they cover (aria-rowspan, aria-colspan), and the header of
+// their column among headers, and reports whether one of them is chosen.
+// A cell is in the column the app gave it (aria-colindex), else in the
+// one after those the cell before it covers.
 func (s *surface) placeCells(row *accessElement, index int, headers []uint64) (chosen bool) {
-	col := 0
+	col := 1
 	for _, cid := range row.children {
 		c := s.elements[cid]
 		if c == nil || !cell(c.node.Role) {
 			continue
 		}
-		col++
-		c.header = 0
-		if col <= len(headers) && c.node.Role != platform.RoleColumnHeader {
-			c.header = headers[col-1]
+		if c.node.ColIndex > 0 {
+			col = c.node.ColIndex
 		}
-		if at := [2]int{index, col}; c.at != at {
-			if index > 0 && c.at[0] != index {
-				send(c.obj, "setAccessibilityRowIndexRange:", uintptr(index-1), 1)
+		r := index
+		if c.node.RowIndex > 0 && index > 0 {
+			r = c.node.RowIndex
+		}
+		c.header = 0
+		if c.node.Role != platform.RoleColumnHeader {
+			for _, h := range headers {
+				if hc := s.elements[h]; hc != nil && hc.at[1] > 0 && hc.at[1] <= col && col < hc.at[1]+hc.at[3] {
+					c.header = h
+					break
+				}
 			}
-			if c.at[1] != col {
-				send(c.obj, "setAccessibilityColumnIndexRange:", uintptr(col-1), 1)
+		}
+		if at := [4]int{r, col, max(c.node.RowSpan, 1), max(c.node.ColSpan, 1)}; c.at != at {
+			if r > 0 && (c.at[0] != r || c.at[2] != at[2]) {
+				send(c.obj, "setAccessibilityRowIndexRange:", uintptr(r-1), uintptr(at[2]))
+			}
+			if c.at[1] != col || c.at[3] != at[3] {
+				send(c.obj, "setAccessibilityColumnIndexRange:", uintptr(col-1), uintptr(at[3]))
 			}
 			c.at = at
 		}
+		col += c.at[3]
 		chosen = chosen || chooses(c.node) && c.node.States&platform.AccessChecked != 0
 	}
 	return chosen
+}
+
+// rowRole reports whether nodes of a role are rows of a list, a table or
+// an outline.
+func rowRole(r platform.AccessRole) bool {
+	return r == platform.RoleRow || r == platform.RoleListItem || r == platform.RoleTreeItem
+}
+
+// ariaGrid returns the value of an attribute of a table's size or a row's
+// or a cell's place in it that the app gave (aria-rowcount and the like),
+// as WebKit gives them, 0 for none: a cell's row index is its row's unless
+// it has one of its own.
+func (el *accessElement) ariaGrid(attr string) int {
+	n := &el.node
+	switch attr {
+	case "AXARIARowCount":
+		if n.Role.Tabular() {
+			return n.RowCount
+		}
+	case "AXARIAColumnCount":
+		if n.Role.Tabular() {
+			return n.ColCount
+		}
+	case "AXARIARowIndex":
+		switch {
+		case n.Role == platform.RoleRow:
+			return n.RowIndex
+		case cell(n.Role):
+			if n.RowIndex > 0 {
+				return n.RowIndex
+			}
+			if row := el.s.w.b.byAccess[el.parent]; row != nil && row.node.Role == platform.RoleRow {
+				return row.node.RowIndex
+			}
+		}
+	case "AXARIAColumnIndex":
+		if cell(n.Role) {
+			return n.ColIndex
+		}
+	}
+	return 0
+}
+
+// ariaGridAttrs are the attributes ariaGrid answers.
+var ariaGridAttrs = [...]string{"AXARIARowCount", "AXARIAColumnCount", "AXARIARowIndex", "AXARIAColumnIndex"}
+
+// roleDescription is what the node's role is called: what the app says
+// (aria-roledescription), else, for a role AppKit has no name for, the
+// name WAI-ARIA gives it.
+func roleDescription(n platform.AccessNode) string {
+	switch {
+	case n.RoleDescription != "":
+		return n.RoleDescription
+	case n.Role == platform.RoleTabPanel:
+		return "tab panel"
+	}
+	return ""
 }
 
 func roleOf(n platform.AccessNode) (role, subrole string) {
@@ -268,6 +393,12 @@ func titled(r platform.AccessRole) bool {
 		return true
 	}
 	return false
+}
+
+// secret reports whether n is a password field, whose text, as
+// NSSecureTextField's, assistive technology never reads.
+func secret(n platform.AccessNode) bool {
+	return n.Role == platform.RoleTextField && n.States&platform.AccessPassword != 0
 }
 
 // textual reports whether elements of a role edit text: text fields and
@@ -360,12 +491,7 @@ func (el *accessElement) apply(n platform.AccessNode, fresh bool) (valueChanged 
 			send(obj, "setAccessibilityExpanded:", boolArg(n.States&platform.AccessExpanded != 0))
 		}
 	}
-	if (n.Role == platform.RoleSlider || n.Role == platform.RoleSeparator) && (fresh || n.Role != o.Role || n.States&platform.AccessVertical != o.States&platform.AccessVertical) {
-		// NSAccessibilityOrientationVertical or Horizontal.
-		orient := 2
-		if n.States&platform.AccessVertical != 0 {
-			orient = 1
-		}
+	if orient := orientation(n); orient != 0 && fresh || !fresh && orient != orientation(o) {
 		send(obj, "setAccessibilityOrientation:", uintptr(orient))
 	}
 	if n.Role.Ranged() {
@@ -392,6 +518,10 @@ func (el *accessElement) apply(n platform.AccessNode, fresh bool) (valueChanged 
 	}
 	if n.PosInSet > 0 && (fresh || n.PosInSet != o.PosInSet) {
 		send(obj, "setAccessibilityIndex:", uintptr(n.PosInSet-1))
+	} else if n.PosInSet == 0 && n.RowIndex > 0 && rowRole(n.Role) && (fresh || n.RowIndex != o.RowIndex || o.PosInSet != 0) {
+		// The row of a grid built only where it shows, which says which
+		// of all it is (aria-rowindex).
+		send(obj, "setAccessibilityIndex:", uintptr(n.RowIndex-1))
 	}
 	if chooses(n) && (fresh || !chooses(o) || n.States&platform.AccessChecked != o.States&platform.AccessChecked) {
 		send(obj, "setAccessibilitySelected:", boolArg(n.States&platform.AccessChecked != 0))
@@ -441,19 +571,51 @@ func (s *surface) accessRequested() {
 }
 
 func (s *surface) UpdateAccessibility(tree *platform.AccessTree) {
-	if tree == nil || s.w.closed {
+	if tree == nil || s.w.closed || s.accessDead {
 		return
 	}
+	// AppKit may synchronously reenter through an accessibility notification.
+	// Finish one tree before applying the newest nested update: a nested
+	// prune must not remove elements the outer transaction still uses.
+	if s.updating {
+		s.accessPending = tree
+		return
+	}
+	defer func() { s.accessPending = nil }()
+	for tree != nil && !s.w.closed && !s.accessDead {
+		s.accessPending = nil
+		s.updateAccessibility(tree)
+		tree = s.accessPending
+	}
+}
+
+func (s *surface) updateAccessibility(tree *platform.AccessTree) {
 	loadAccess()
 	withPool(func() {
+		// Closing a window during a native callback releases its surface.
+		// Keep the receivers alive until this transaction unwinds.
+		view, win := retain(s.view), retain(s.w.win)
+		defer release(view)
+		defer release(win)
 		s.updating = true
-		defer func() { s.updating = false }()
+		defer func() {
+			s.updating = false
+			if s.accessDead {
+				s.destroyAccess()
+			}
+		}()
 		if s.elements == nil {
 			s.elements = map[uint64]*accessElement{}
 		}
 		changed := false
 		objs := make([]id, len(tree.Nodes))
 		var valueChanged, busyChanged []id
+		// Text fields whose selection alone moved, and how.
+		type moved struct {
+			obj id
+			c   platform.TextSelectionChange
+		}
+		var selMoved []moved
 		fresh := map[uint64]bool{}
 		for i, n := range tree.Nodes {
 			// VoiceOver reads no chosen state of a cell (AXSelected), nor
@@ -476,6 +638,10 @@ func (s *surface) UpdateAccessibility(tree *platform.AccessTree) {
 				changed = true
 			} else {
 				wasBusy := el.node.States & platform.AccessBusy
+				o := &el.node
+				if textual(n.Role) && textual(o.Role) && n.Value == o.Value && (n.SelStart != o.SelStart || n.SelEnd != o.SelEnd) {
+					selMoved = append(selMoved, moved{el.obj, platform.SelectionChange(n.Value, o.SelStart, o.SelEnd, n.SelStart, n.SelEnd)})
+				}
 				if el.apply(n, false) {
 					valueChanged = append(valueChanged, el.obj)
 				}
@@ -484,6 +650,9 @@ func (s *surface) UpdateAccessibility(tree *platform.AccessTree) {
 				}
 			}
 			objs[i] = el.obj
+		}
+		if s.w.closed || s.accessDead {
+			return
 		}
 		children := make([][]uint64, len(tree.Nodes))
 		childObjs := make([][]id, len(tree.Nodes))
@@ -523,18 +692,23 @@ func (s *surface) UpdateAccessibility(tree *platform.AccessTree) {
 				changed = true
 			}
 		}
+		if s.w.closed || s.accessDead {
+			return
+		}
 		for _, v := range s.w.webViews {
 			if !grafted[v] {
 				v.accessParent = 0
 			}
 		}
-		// Lists and tables: their rows, those that show, those chosen, and
-		// how many they have, built or not. A list's own rows say where
-		// they are among all; the rows of other tables, where among those.
+		// Lists, tables and grids: their rows, those that show, those
+		// chosen, and how many they have, built or not. A list's own rows
+		// say where they are among all, as do those of a grid the app
+		// says (aria-rowindex); the rows of other tables, where among
+		// those.
 		var selectionChanged, cellsChanged []*accessElement
 		var chosenNews []string
 		for i, n := range tree.Nodes {
-			if n.Role != platform.RoleList && n.Role != platform.RoleTable && n.Role != platform.RoleTree {
+			if n.Role != platform.RoleList && n.Role != platform.RoleTree && !n.Role.Tabular() {
 				continue
 			}
 			el := s.elements[n.ID]
@@ -554,21 +728,30 @@ func (s *surface) UpdateAccessibility(tree *platform.AccessTree) {
 			el.headers = headers
 			var rows, shown, chosen []id
 			var chosenIDs []uint64
+			itemsSet := 0
 			for _, cid := range children[i] {
 				c := s.elements[cid]
-				header := n.SetSize > 0 && c.node.PosInSet == 0
-				if r := c.node.Role; r != platform.RoleRow && r != platform.RoleListItem && r != platform.RoleTreeItem || header {
-					if r == platform.RoleRow {
+				if !rowRole(c.node.Role) || n.SetSize > 0 && c.node.PosInSet == 0 && c.node.RowIndex == 0 {
+					if c.node.Role == platform.RoleRow {
 						s.placeCells(c, 0, nil)
 					}
 					continue // a table's header
 				}
 				index := c.node.PosInSet - 1
-				if c.node.PosInSet == 0 {
+				switch {
+				case c.node.PosInSet > 0:
+				case c.node.RowIndex > 0:
+					index = c.node.RowIndex - 1 // set with the row (aria-rowindex)
+				default:
 					index = len(rows)
 					send(c.obj, "setAccessibilityIndex:", uintptr(index))
 				}
 				rows = append(rows, c.obj)
+				if n.Role == platform.RoleList {
+					// The set the items of a list of the app's own say
+					// they are in (aria-setsize).
+					itemsSet = max(itemsSet, c.node.SetSize)
+				}
 				if c.node.States&platform.AccessOffscreen == 0 {
 					shown = append(shown, c.obj)
 				}
@@ -587,7 +770,10 @@ func (s *surface) UpdateAccessibility(tree *platform.AccessTree) {
 			}
 			count := n.SetSize
 			if count == 0 {
-				count = len(rows)
+				count = n.RowCount
+			}
+			if count == 0 {
+				count = max(itemsSet, len(rows))
 			}
 			if count != el.count {
 				el.count = count
@@ -637,6 +823,9 @@ func (s *surface) UpdateAccessibility(tree *platform.AccessTree) {
 				send(el.obj, "setAccessibilitySelectedCells:", uintptr(nsArray(cells...)))
 			}
 		}
+		if s.w.closed || s.accessDead {
+			return
+		}
 		release(s.topLevel)
 		s.topLevel = retain(nsArray(top...))
 		live := make(map[uint64]bool, len(tree.Nodes))
@@ -652,10 +841,13 @@ func (s *surface) UpdateAccessibility(tree *platform.AccessTree) {
 				changed = true
 			}
 		}
+		if s.w.closed || s.accessDead {
+			return
+		}
 		// What the elements control (aria-controls), among those left.
 		for _, n := range tree.Nodes {
 			el := s.elements[n.ID]
-			if len(n.Controls) == 0 && el.linked == nil {
+			if el == nil || len(n.Controls) == 0 && el.linked == nil {
 				continue
 			}
 			var linked []id
@@ -669,11 +861,17 @@ func (s *surface) UpdateAccessibility(tree *platform.AccessTree) {
 				send(el.obj, "setAccessibilityLinkedUIElements:", uintptr(nsArray(linked...)))
 			}
 		}
+		if s.w.closed || s.accessDead {
+			return
+		}
 		if changed {
 			postNote(s.view, "AXLayoutChanged")
 		}
 		for _, obj := range valueChanged {
 			postNote(obj, "AXValueChanged")
+		}
+		for _, m := range selMoved {
+			postSelectionChange(m.obj, m.c)
 		}
 		for _, el := range selectionChanged {
 			postNote(el.obj, "AXSelectedRowsChanged")
@@ -700,19 +898,26 @@ func (s *surface) UpdateAccessibility(tree *platform.AccessTree) {
 	})
 }
 
-// destroyAccess releases the elements of a surface.
+// destroyAccess retires a surface before notifying AppKit. A notification may
+// reenter this method or UpdateAccessibility, so detach ownership first and
+// defer releasing elements that an active update can still be using.
 func (s *surface) destroyAccess() {
+	s.accessDead = true
+	s.accessPending = nil
+	if s.updating {
+		return
+	}
+	elements, top := s.elements, s.topLevel
+	s.elements, s.topLevel, s.access = nil, 0, platform.AccessTree{}
 	for _, v := range s.w.webViews {
 		v.accessParent = 0
 	}
-	for nid, el := range s.elements {
-		postNote(el.obj, "AXUIElementDestroyed")
+	for _, el := range elements {
 		delete(s.w.b.byAccess, el.obj)
+		postNote(el.obj, "AXUIElementDestroyed")
 		release(el.obj)
-		delete(s.elements, nid)
 	}
-	release(s.topLevel)
-	s.topLevel = 0
+	release(top)
 }
 
 // accessAt returns the innermost element at a point of the view.
@@ -787,8 +992,8 @@ func registerAccessClass() {
 		// What the app calls the element's role, as WebKit says
 		// aria-roledescription, else AppKit's name of it.
 		method("accessibilityRoleDescription", func(self id, cmd objc.SEL) id {
-			if el := b().accessElementOf(self); el != nil && el.node.RoleDescription != "" {
-				return nsString(el.node.RoleDescription)
+			if el := b().accessElementOf(self); el != nil && roleDescription(el.node) != "" {
+				return nsString(roleDescription(el.node))
 			}
 			return sendSuper(self, "MyGoAccessibilityElement", cmd)
 		}),
@@ -811,6 +1016,11 @@ func registerAccessClass() {
 			}
 			if el.node.States&platform.AccessInvalid != 0 {
 				names = send(names, "arrayByAddingObject:", uintptr(nsString("AXInvalid")))
+			}
+			// The elements holding its error, as WebKit's say
+			// aria-errormessage.
+			if errorMessages(el.node) {
+				names = send(names, "arrayByAddingObject:", uintptr(nsString("AXErrorMessageElements")))
 			}
 			if menuItem(el.node.Role) {
 				names = send(names, "arrayByAddingObject:", uintptr(nsString("AXMenuItemMarkChar")))
@@ -841,14 +1051,20 @@ func registerAccessClass() {
 				if r != platform.RoleCell {
 					more = append(more, "AXSortDirection") // as WebKit's headers
 				}
-			case r == platform.RoleTable:
+			case r.Tabular():
 				more = []string{"AXSelectedRows", "AXSelectedCells"}
 				if el.headers != nil {
 					more = append(more, "AXColumnHeaderUIElements")
 				}
 			}
-			if el.node.RoleDescription != "" {
+			if roleDescription(el.node) != "" {
 				more = append(more, "AXRoleDescription")
+			}
+			// What describes it (Description, DescribedBy, ErrorMessage),
+			// which the older API neither lists nor answers for what
+			// setAccessibilityHelp: set, as it does AXEnabled.
+			if el.node.Description != "" {
+				more = append(more, "AXHelp")
 			}
 			for _, name := range more {
 				if a := nsString(name); !sendBool(names, "containsObject:", uintptr(a)) {
@@ -876,6 +1092,13 @@ func registerAccessClass() {
 			if el.node.KeyShortcuts != "" {
 				names = send(names, "arrayByAddingObject:", uintptr(nsString("AXKeyShortcutsValue")))
 			}
+			// The size of a grid, and the place of its rows and cells, as
+			// WebKit's say aria-rowcount and the like.
+			for _, attr := range ariaGridAttrs {
+				if el.ariaGrid(attr) > 0 {
+					names = send(names, "arrayByAddingObject:", uintptr(nsString(attr)))
+				}
+			}
 			return names
 		}),
 		method("accessibilityAttributeValue:", func(self id, cmd objc.SEL, attr id) id {
@@ -884,6 +1107,16 @@ func registerAccessClass() {
 				case "AXInvalid":
 					if el.node.States&platform.AccessInvalid != 0 {
 						return nsString("true")
+					}
+				case "AXErrorMessageElements":
+					if errorMessages(el.node) {
+						objs := make([]id, 0, len(el.node.ErrorMessage))
+						for _, mid := range el.node.ErrorMessage {
+							if m := el.s.elements[mid]; m != nil {
+								objs = append(objs, m.obj)
+							}
+						}
+						return nsArray(objs...)
 					}
 				case "AXMenuItemMarkChar":
 					if m := markChar(el.node); m != "" {
@@ -900,9 +1133,17 @@ func registerAccessClass() {
 					return nsBool(el.node.States&platform.AccessBusy != 0)
 				case "AXEnabled":
 					return nsBool(el.node.States&platform.AccessDisabled == 0)
+				// What describes it, as the newer API's accessibilityHelp:
+				// its error first while invalid, then its description, a
+				// line each.
+				case "AXHelp":
+					if el.node.Description != "" {
+						return nsString(el.node.Description)
+					}
+					return 0
 				// The role and subrole the newer API was given, so that
 				// both APIs agree: AppKit's answer here missed a header
-				// made a sort button.
+				// made a sort button, and a grid's table.
 				case "AXRole", "AXSubrole":
 					role, subrole := roleOf(el.node)
 					if stringOf(attr) == "AXRole" {
@@ -916,8 +1157,8 @@ func registerAccessClass() {
 				// answer here leaves out though accessibilityRoleDescription
 				// gives it.
 				case "AXRoleDescription":
-					if el.node.RoleDescription != "" {
-						return nsString(el.node.RoleDescription)
+					if roleDescription(el.node) != "" {
+						return nsString(roleDescription(el.node))
 					}
 				case "AXSelected":
 					if cell(el.node.Role) && chooses(el.node) {
@@ -927,21 +1168,21 @@ func registerAccessClass() {
 						return nsBool(true)
 					}
 				case "AXRowIndexRange", "AXColumnIndexRange":
-					i := el.at[0]
+					i, n := el.at[0], el.at[2]
 					if stringOf(attr) == "AXColumnIndexRange" {
-						i = el.at[1]
+						i, n = el.at[1], el.at[3]
 					}
 					if cell(el.node.Role) && i > 0 {
-						return send(class("NSValue"), "valueWithRange:", uintptr(i-1), 1)
+						return send(class("NSValue"), "valueWithRange:", uintptr(i-1), uintptr(n))
 					}
 				case "AXSelectedCells", "AXSelectedRows", "AXColumnHeaderUIElements":
 					var ids []uint64
 					switch {
-					case el.node.Role == platform.RoleTable && stringOf(attr) == "AXSelectedCells":
+					case el.node.Role.Tabular() && stringOf(attr) == "AXSelectedCells":
 						ids = el.chosenCells
-					case el.node.Role == platform.RoleTable && stringOf(attr) == "AXSelectedRows":
+					case el.node.Role.Tabular() && stringOf(attr) == "AXSelectedRows":
 						ids = el.chosen
-					case el.node.Role == platform.RoleTable:
+					case el.node.Role.Tabular():
 						ids = el.headers
 					case cell(el.node.Role) && el.header != 0:
 						ids = []uint64{el.header}
@@ -991,6 +1232,10 @@ func registerAccessClass() {
 					if el.node.KeyShortcuts != "" {
 						return nsString(el.node.KeyShortcuts)
 					}
+				case "AXARIARowCount", "AXARIAColumnCount", "AXARIARowIndex", "AXARIAColumnIndex":
+					if v := el.ariaGrid(stringOf(attr)); v > 0 {
+						return nsNumberInt(v)
+					}
 				}
 			}
 			return sendSuper(self, "MyGoAccessibilityElement", cmd, uintptr(attr))
@@ -999,7 +1244,7 @@ func registerAccessClass() {
 		// NSAccessibilityElement does not answer (calling super throws):
 		// AppKit's answer without it is the attributes of the setters the
 		// class overrides, AXValue, AXFocused and a row's AXDisclosing,
-		// kept but for the value of a read-only text field, which is not
+		// kept but for the value of a read-only element, which is not
 		// settable, as WebKit's.
 		method("accessibilityIsAttributeSettable:", func(self id, _ objc.SEL, attr id) bool {
 			el := b().accessElementOf(self)
@@ -1008,6 +1253,11 @@ func registerAccessClass() {
 			}
 			switch stringOf(attr) {
 			case "AXValue":
+				// Nor is the value of anything read-only (aria-readonly),
+				// as Core-AAM maps it.
+				if el.node.States&platform.AccessReadOnly != 0 {
+					return false
+				}
 				return !textual(el.node.Role) || el.node.Actions&platform.ActionSetValue != 0
 			case "AXSelectedText":
 				return textual(el.node.Role) && el.node.Actions&platform.ActionSetValue != 0
@@ -1102,16 +1352,25 @@ func registerAccessClass() {
 			}
 		}),
 		method("setAccessibilityValue:", func(self id, cmd objc.SEL, value id) {
-			sendSuper(self, "MyGoAccessibilityElement", cmd, uintptr(value))
-			if el := b().accessElementOf(self); el != nil && textual(el.node.Role) {
+			// What assistive technology writes to a password field is
+			// not kept, or any other could read it back; the content's
+			// own value, empty, still is.
+			el := b().accessElementOf(self)
+			if el == nil || !secret(el.node) || el.s.updating {
+				sendSuper(self, "MyGoAccessibilityElement", cmd, uintptr(value))
+			}
+			if el != nil && textual(el.node.Role) {
 				el.act(platform.AccessSetValue, stringOf(value))
 			}
 		}),
 		// Typing into a text field over its selection, as Voice Control,
 		// dictation and automation insert text (kAXSelectedTextAttribute).
 		method("setAccessibilitySelectedText:", func(self id, cmd objc.SEL, text id) {
-			sendSuper(self, "MyGoAccessibilityElement", cmd, uintptr(text))
-			if el := b().accessElementOf(self); el != nil && textual(el.node.Role) && el.node.Actions&platform.ActionSetValue != 0 {
+			el := b().accessElementOf(self)
+			if el == nil || !secret(el.node) {
+				sendSuper(self, "MyGoAccessibilityElement", cmd, uintptr(text))
+			}
+			if el != nil && textual(el.node.Role) && el.node.Actions&platform.ActionSetValue != 0 {
 				el.act(platform.AccessInsertText, stringOf(text))
 			}
 		}),
@@ -1150,16 +1409,62 @@ func registerAccessClass() {
 			}
 			return attributedAccessString(&el.node, r)
 		}),
-		method("accessibilityLineForIndex:", func(self id, _ objc.SEL, i int) int { return 0 }),
+		// Lines of the text, which VoiceOver reads by: a line ends after
+		// its line feed, as the Windows and Linux bridges take lines.
+		method("accessibilityLineForIndex:", func(self id, _ objc.SEL, i int) int {
+			if el := b().accessElementOf(self); el != nil {
+				return platform.LineOfUnit(el.node.Value, i)
+			}
+			return 0
+		}),
 		method("accessibilityRangeForLine:", func(self id, _ objc.SEL, line int) nsRange {
 			if el := b().accessElementOf(self); el != nil {
-				return nsRange{Length: uint(units([]rune(el.node.Value)))}
+				if start, n, ok := platform.LineUnits(el.node.Value, line); ok {
+					return nsRange{Location: uint(start), Length: uint(n)}
+				}
 			}
-			return nsRange{}
+			return nsRange{Location: nsNotFound}
 		}),
+		// The line the caret is on, which VoiceOver reads as it moves,
+		// and the text in view, found as asked rather than every frame,
+		// as they take a walk through the text.
+		method("accessibilityInsertionPointLineNumber", func(self id, _ objc.SEL) int {
+			el := b().accessElementOf(self)
+			if el == nil {
+				return 0
+			}
+			line, i := 0, 0
+			for _, r := range el.node.Value {
+				if i >= el.node.SelStart {
+					break
+				}
+				if r == '\n' {
+					line++
+				}
+				i++
+			}
+			return line
+		}),
+		method("accessibilityVisibleCharacterRange", func(self id, _ objc.SEL) nsRange {
+			el := b().accessElementOf(self)
+			if el == nil {
+				return nsRange{}
+			}
+			n := &el.node
+			if len(n.LineBoxes) == 0 {
+				return nsRange{Length: uint(units([]rune(n.Value)))}
+			}
+			first, _, _ := platform.LineUnits(n.Value, n.LineBoxes[0].Line)
+			start, count, _ := platform.LineUnits(n.Value, n.LineBoxes[len(n.LineBoxes)-1].Line)
+			return nsRange{Location: uint(first), Length: uint(max(start+count-first, 0))}
+		}),
+		// Where a range shows, which VoiceOver's cursor outlines: the
+		// lines it is on, as the content laid them out, else the element.
 		method("accessibilityFrameForRange:", func(self id, _ objc.SEL, r nsRange) NSRect {
 			if el := b().accessElementOf(self); el != nil {
-				return el.s.screenRect(el.node.Bounds)
+				lo := int(min(r.Location, uint(1<<31)))
+				n := int(min(r.Length, uint(1<<31)))
+				return el.s.screenRect(platform.RangeBounds(&el.node, lo, n))
 			}
 			return NSRect{}
 		}),

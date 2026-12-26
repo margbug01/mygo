@@ -1,6 +1,10 @@
 package ui
 
-import "github.com/egoist/mygo/internal/text"
+import (
+	"slices"
+
+	"github.com/egoist/mygo/internal/text"
+)
 
 // formBuild is a Form being built: the boxes of its fields' labels, which
 // its layout makes as wide as the widest.
@@ -33,6 +37,7 @@ func coreForm(c *context, fn func()) *node {
 	f.widget = "Form"
 	fb := &formBuild{}
 	f.form = fb
+	f.special = true // it lays its labels out
 	saved := c.form
 	c.form = fb
 	f.Children(fn)
@@ -55,6 +60,7 @@ func (fb *formBuild) alignLabels() {
 		}
 	}
 	for _, l := range fb.labels {
+		journalKeep(l.c.rt, &l.width)
 		l.width = px(w)
 		l.parent.forgetIntrinsic()
 	}
@@ -109,8 +115,8 @@ func coreField(c *context, label string, fn func()) *node {
 	}
 	if namesItself(ctrl) {
 		f.Role(RoleGroup).Label(label)
-	} else if ctrl.nameFrom == nil || ctrl.nameFrom.label == "" {
-		ctrl.nameFrom = l
+	} else if named := ctrl.resolve(ctrl.nameFrom); named == nil || named.label == "" {
+		ctrl.nameFrom = refTo(l)
 	}
 	l.labels(ctrl)
 	l.styleFn = func(l *node) {
@@ -139,10 +145,10 @@ func (e *node) LabelledBy(label *node) *node {
 		return e
 	}
 	ctrl := e
-	if e.focusTo != nil {
-		ctrl = e.focusTo // the input of the box around it, as a SearchField's
+	if in := e.resolve(e.focusTo); in != nil {
+		ctrl = in // the input of the box around it, as a SearchField's
 	}
-	ctrl.nameFrom, ctrl.labelledBy = label, true
+	ctrl.nameFrom, ctrl.labelledBy = refTo(label), true
 	label.labels(ctrl)
 	return e
 }
@@ -168,7 +174,7 @@ func (e *node) labels(ctrl *node) {
 func fieldControl(e *node) *node {
 	for ch := e.first; ch != nil; ch = ch.next {
 		switch ch.role {
-		case RoleRadioGroup, RoleToolbar, RoleList, RoleListBox, RoleTable, RoleTree, RoleTabList:
+		case RoleRadioGroup, RoleToolbar, RoleList, RoleListBox, RoleTable, RoleTree, RoleTabList, RoleGrid, RoleTreeGrid:
 			return ch
 		}
 		if ch.flags&(flagFocusable|flagEditable) != 0 {
@@ -280,6 +286,78 @@ func (e *node) Error(msg string) *node {
 	target.invalid = true
 	// The error first, as what to read first.
 	target.description = joinDescription(msg, target.description)
+	return e
+}
+
+// Invalid marks the element's value as not valid, as ARIA's aria-invalid,
+// without a message: assistive technology reads the element as invalid,
+// and a text input draws its border in the theme's Danger color, but its
+// description stays as it is. It suits a required field marked as the
+// user leaves it empty, whose message waits for the form to be submitted,
+// or a control whose message is an element of its own (ErrorMessage). On
+// a Field, it marks the field's control. false leaves the element as it
+// is: valid, unless Error, or the control's own check of what is typed
+// into it, marks it.
+//
+//	ui.TextInput(c, &app.card).Label("Card number").
+//		Invalid(app.cardTouched && app.card == "")
+func (e *node) Invalid(on bool) *node {
+	if on {
+		e.describedNode().invalid = true
+	}
+	return e
+}
+
+// DescribedBy has desc, an element the view draws, as a hint below a
+// field or a help text beside it, describe the element to assistive
+// technology, as ARIA's aria-describedby does: screen readers read desc's
+// text after the element's name and value, as a Description, which it
+// follows. The text is desc's Label, else the texts inside it, as a
+// sentence with a link in it, read as one; it counts even when desc is
+// hidden from assistive technology (AccessHidden). Call it once both are
+// built, before or after the element, once for each element describing
+// it, in the order to read them. On a Field, it describes the field's
+// control.
+//
+//	hint := ui.Text(c, "16 digits, no spaces").TextColor(t.TextMuted)
+//	ui.TextInput(c, &app.card).Label("Card number").DescribedBy(hint)
+func (e *node) DescribedBy(desc *node) *node {
+	if target := e.describedNode(); desc != nil && desc != target && !slices.Contains(target.describedBy, refTo(desc)) {
+		target.describedBy = append(target.describedBy, refTo(desc))
+	}
+	return e
+}
+
+// ErrorMessage has msg, an element the view draws holding the message of
+// the element's error, tell assistive technology why its value is not
+// valid, as ARIA's aria-errormessage does: while the element is invalid
+// (Invalid, Error), screen readers read msg's text with it, first in its
+// description, and those that follow the relation go to msg. While it is
+// valid, msg says nothing of it, so the view may keep msg built, empty or
+// hidden. Call it once both are built, once for each element holding a
+// message. On a Field, it is the field's control's message.
+//
+//	in := ui.TextInput(c, &app.email).Label("Email").Invalid(app.emailError != "")
+//	if app.emailError != "" {
+//		in.ErrorMessage(ui.Text(c, app.emailError).TextColor(t.Danger))
+//	}
+func (e *node) ErrorMessage(msg *node) *node {
+	if target := e.describedNode(); msg != nil && msg != target && !slices.Contains(target.errorMessage, refTo(msg)) {
+		target.errorMessage = append(target.errorMessage, refTo(msg))
+	}
+	return e
+}
+
+// describedNode returns the element that the description, the validity
+// and the relations given to e are of: the control of a Field, or the
+// input of a field around one, as a SearchField's, else e.
+func (e *node) describedNode() *node {
+	if f := e.field; f != nil && f.control != nil {
+		return f.control
+	}
+	if in := e.resolve(e.focusTo); in != nil {
+		return in
+	}
 	return e
 }
 

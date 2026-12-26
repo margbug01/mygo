@@ -308,6 +308,7 @@ func (n *webViewNative) Zoom() float64          { return n.web.Zoom() }
 func (n *webViewNative) SetUserAgent(ua string) { n.web.SetUserAgent(ua) }
 func (n *webViewNative) UserAgent() string      { return n.web.UserAgent() }
 func (n *webViewNative) ProcessID() int         { return n.web.ProcessID() }
+func (n *webViewNative) GPUProcessID() int      { return n.web.GPUProcessID() }
 func (n *webViewNative) IsAudible() bool        { return n.web.IsAudible() }
 func (n *webViewNative) SetAudioMuted(v bool)   { n.web.SetAudioMuted(v) }
 func (n *webViewNative) IsAudioMuted() bool     { return n.web.IsAudioMuted() }
@@ -335,6 +336,12 @@ func (n *webViewNative) SetCaptureState(kind platform.CaptureKind, state platfor
 func (n *webViewNative) TogglePictureInPicture() {
 	n.web.TogglePictureInPicture()
 }
+func (n *webViewNative) SetMemoryTarget(target platform.MemoryTarget) {
+	n.web.SetMemoryTarget(target)
+}
+func (n *webViewNative) Suspend(cb func(error)) { n.web.Suspend(cb) }
+func (n *webViewNative) Resume()                { n.web.Resume() }
+func (n *webViewNative) IsSuspended() bool      { return n.web.IsSuspended() }
 func (n *webViewNative) PictureInPictureActive(cb func(bool)) {
 	n.web.PictureInPictureActive(cb)
 }

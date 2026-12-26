@@ -1,4 +1,4 @@
-//go:build linux && (amd64 || arm64)
+//go:build linux && !android && (amd64 || arm64)
 
 package linux
 
@@ -14,6 +14,7 @@ import (
 	"github.com/ebitengine/purego"
 
 	"github.com/egoist/mygo/internal/gpu/gl"
+	"github.com/egoist/mygo/internal/pacing"
 	"github.com/egoist/mygo/internal/platform"
 )
 
@@ -83,13 +84,13 @@ var (
 	gdkFrameClockCurrentTimings func(clock ptr) ptr
 	gdkFrameTimingsRefresh      func(t ptr) int64
 
-	cbSurfaceDraw, cbSurfaceSize, cbSurfaceRealize, cbSurfaceButton ptr
-	cbSurfaceMotion, cbSurfaceLeave, cbSurfaceScroll, cbSurfaceKey  ptr
-	cbSurfaceFocusIn, cbSurfaceFocusOut, cbSurfaceScale, cbIMCommit ptr
-	cbIMPreedit, cbIMPreeditEnd, cbSurfaceRender, cbAreaContext     ptr
-	cbSurfaceUnrealize, cbSurfaceTick, cbSurfaceGesture             ptr
-	cbRenderTick, cbDrawHidden, cbWindowGLDamage                    ptr
-	surfaceCursors                                                  = map[platform.Cursor]ptr{}
+	cbSurfaceDraw, cbSurfaceSize, cbSurfaceRealize, cbSurfaceButton                ptr
+	cbSurfaceEnter, cbSurfaceMotion, cbSurfaceLeave, cbSurfaceScroll, cbSurfaceKey ptr
+	cbSurfaceFocusIn, cbSurfaceFocusOut, cbSurfaceScale, cbIMCommit                ptr
+	cbIMPreedit, cbIMPreeditEnd, cbSurfaceRender, cbAreaContext                    ptr
+	cbSurfaceUnrealize, cbSurfaceTick, cbSurfaceGesture                            ptr
+	cbRenderTick, cbDrawHidden, cbWindowGLDamage                                   ptr
+	surfaceCursors                                                                 = map[platform.Cursor]ptr{}
 )
 
 func loadSurface() {
@@ -187,12 +188,18 @@ type surface struct {
 	pinch float64
 	// touch follows the fingers on the area; touched tells that GDK
 	// gave it touches, which the mouse GTK made of them must not repeat.
-	touch   touchGesture
+	touch   platform.TouchGesture
 	touched bool
+	// points numbers the fingers, for the views that follow each.
+	points touchPoints
 
 	textInput bool
 	caret     platform.RectF
 	input     platform.TextInputState
+	// focused tells that the area has the keyboard; imFocused that the
+	// input context has the focus, which syncIM keeps to a text input
+	// the content focuses with input methods on.
+	focused, imFocused bool
 	// lastKey is a copy of the last key press, which a context menu the
 	// key opens shows for.
 	lastKey ptr
@@ -232,7 +239,7 @@ func (w *window) createSurface() {
 	connect(s.im, "preedit-end", cbIMPreeditEnd, data)
 	s.connectSystem(data)
 	w.surface = s
-	if s.gl && w.b.waylandSurface != nil {
+	if s.gl && (w.b.waylandSurface != nil || w.b.onX11 && pacing.Uncapped) {
 		connect(w.win, "draw", cbWindowGLDamage, data)
 	}
 }
@@ -328,6 +335,7 @@ func (s *surface) newArea(gl bool) {
 	connect(s.area, "button-press-event", cbSurfaceButton, data)
 	connect(s.area, "button-release-event", cbSurfaceButton, data)
 	connect(s.area, "motion-notify-event", cbSurfaceMotion, data)
+	connect(s.area, "enter-notify-event", cbSurfaceEnter, data)
 	connect(s.area, "leave-notify-event", cbSurfaceLeave, data)
 	connect(s.area, "scroll-event", cbSurfaceScroll, data)
 	connect(s.area, "event", cbSurfaceGesture, data)
@@ -591,7 +599,8 @@ func (s *surface) refreshMilliHz() int32 {
 // on a 165 Hz display under Niri, as on X11 without a compositor
 // (#1219). Each frame asks the monitor again, which follows the window to
 // another; one whose rate is unknown keeps the clock's 60 Hz, and a
-// compositor's rate arriving later replaces this one.
+// compositor's rate arriving later replaces this one. Uncapped, it tells
+// uncappedInterval instead.
 func (s *surface) paceFrameClock() {
 	clock := gtkWidgetGetFrameClock(s.area)
 	if clock == 0 {
@@ -601,10 +610,25 @@ func (s *surface) paceFrameClock() {
 	if t == 0 || gdkFrameTimingsRefresh(t) != 0 {
 		return
 	}
-	if us := refreshInterval(s.refreshMilliHz()); us > 0 {
+	us := refreshInterval(s.refreshMilliHz())
+	if pacing.Uncapped {
+		us = uncappedInterval
+	}
+	if us > 0 {
 		setRefreshInterval(t, us, gdkFrameTimingsRefresh)
 	}
 }
+
+// uncappedInterval is the refresh interval paceFrameClock tells GTK's
+// frame clock while frames are uncapped (MYGO_UNCAPPED), in microseconds:
+// the least that is not unknown (0, which the clock takes as 1/60 s), so
+// that the clock starts the next frame as soon as the last was painted,
+// after the events that came meanwhile, as its timer of 0 ms runs below
+// them. A compositor that tells when frames show (presentation times, as
+// an X11 compositor sending _NET_WM_FRAME_TIMINGS does) or holds the clock
+// until it took the last (Wayland's frame callbacks, which GDK asks for
+// frames drawn in memory), still paces it.
+const uncappedInterval = 1
 
 // refreshInterval returns the time between refreshes of a display of mhz
 // millihertz in microseconds, as GDK computes it from a Wayland output's
@@ -740,22 +764,47 @@ func (s *surface) SetTextInput(t platform.TextInputState) {
 		s.clientComposition.Reset()
 		gtkIMContextReset(s.im)
 	}
-	// Without input methods, the input context loses the focus, as a
-	// Wayland compositor's input method grabs the keys while it has it,
-	// and keys type the layout's characters (typed), as winit's do.
-	if was, raw := s.rawInput(), active && t.NoInputMethod; raw != was {
-		if raw {
-			gtkIMContextFocusOut(s.im)
-		} else if gtkWidgetHasFocus(s.area) {
-			gtkIMContextFocusIn(s.im)
-		}
-	}
 	s.input = t
 	s.textInput, s.caret = active, caret
 	if active {
 		r := gdkRectangle{X: int32(caret.X), Y: int32(caret.Y), Width: max(int32(caret.W), 1), Height: int32(caret.H + 0.5)}
 		gtkIMContextSetCursorLoc(s.im, &r)
 	}
+	s.syncIM()
+}
+
+// syncIM gives the input context the focus while the area has the keyboard
+// and a text input of the content takes text with input methods on, and
+// takes it back otherwise, once for each change, as GtkEntry has it. With
+// the focus, a Wayland compositor's input method grabs the keys
+// (zwp_text_input_v3): Fcitx 5 hands a held key's repeats back as a release
+// and a press each, so the content saw no key held (#345). Without input
+// methods, keys type the layout's characters (typed), as winit's do.
+func (s *surface) syncIM() {
+	want := s.focused && s.textInput && !s.input.NoInputMethod
+	if want == s.imFocused {
+		return
+	}
+	s.imFocused = want
+	if want {
+		gtkIMContextFocusIn(s.im)
+	} else {
+		gtkIMContextFocusOut(s.im)
+	}
+}
+
+// focusIn and focusOut follow the area's keyboard focus.
+func (s *surface) focusIn() {
+	s.focused = true
+	s.syncIM()
+	s.send(platform.SurfaceEvent{Kind: platform.SurfaceFocus})
+}
+
+func (s *surface) focusOut() {
+	s.focused = false
+	s.syncIM()
+	s.down.clear()
+	s.send(platform.SurfaceEvent{Kind: platform.SurfaceBlur})
 }
 
 // rawInput reports whether the focused element takes text with input
@@ -800,6 +849,23 @@ func (s *surface) send(ev platform.SurfaceEvent) bool {
 	return s.w.h.SurfaceEvent(ev)
 }
 
+// grabBroken handles a GdkEventGrabBroken (GDK_GRAB_BROKEN, 35: type 0,
+// keyboard 20): the pointer's grab of a press, implicit or not, went to
+// another window, as a menu popping up, or ended as the window hid, and
+// the release will not come here. The press ends with none
+// (platform.PointerCancel), unless it starts a data drag (StartDataDrag),
+// whose end ends it.
+func (s *surface) grabBroken(event ptr) {
+	if field[int32](event, 20) != 0 || s.dragRequest != nil {
+		return // the keyboard's grab, or the drag's
+	}
+	if s.lastPointer != 0 {
+		gdkEventFree(s.lastPointer)
+		s.lastPointer = 0
+	}
+	s.send(platform.SurfaceEvent{Kind: platform.PointerCancel})
+}
+
 // touchEvent gives a GdkEventTouch (GDK_TOUCH_BEGIN 37, UPDATE 38, END
 // 39, CANCEL 40) to the surface's gesture and sends what it does.
 // GdkEventTouch, as GdkEventButton up to state: type 0, time 20, x 24,
@@ -807,19 +873,33 @@ func (s *surface) send(ev platform.SurfaceEvent) bool {
 func (s *surface) touchEvent(typ int32, event ptr) {
 	s.touched = true
 	seq, x, y, t := field[ptr](event, 56), field[float64](event, 24), field[float64](event, 32), field[uint32](event, 20)
+	// Each finger, for the views that follow each, besides what the
+	// gesture makes of them. GDK tells no size of their contact: Width
+	// and Height stay 0.
+	finger := platform.SurfaceEvent{Kind: platform.TouchCancel}
+	if typ == 37 && field[int32](event, 64) != 0 {
+		for _, finger.ID = range s.points.reset() {
+			s.send(finger)
+		}
+	}
+	if kind, id, ok := s.points.event(typ, seq); ok {
+		finger.Kind, finger.ID, finger.X, finger.Y = kind, id, x, y
+		finger.Mods, finger.Pressure = gdkMods(field[uint32](event, 48)), eventPressure(event)
+		s.send(finger)
+	}
 	var evs []platform.SurfaceEvent
 	switch typ {
 	case 37:
 		if field[int32](event, 64) != 0 {
 			// The first finger of new touches: no other is down, whatever
 			// ended unseen, as under a grab.
-			s.touch.fingers = s.touch.fingers[:0]
+			s.touch.Reset()
 		}
-		evs = s.touch.begin(seq, x, y, t)
+		evs = s.touch.Begin(seq, x, y, t)
 	case 38:
-		evs = s.touch.move(seq, x, y)
+		evs = s.touch.Move(seq, x, y)
 	default:
-		evs = s.touch.end(seq, x, y, t, typ == 40)
+		evs = s.touch.End(seq, x, y, t, typ == 40)
 	}
 	mods := gdkMods(field[uint32](event, 48))
 	pressure := eventPressure(event)
@@ -832,7 +912,7 @@ func (s *surface) touchEvent(typ int32, event ptr) {
 			}
 			// Taps land further apart than clicks.
 			dc := doubleClick()
-			dc.DX, dc.DY = max(dc.DX, touchSlop), max(dc.DY, touchSlop)
+			dc.DX, dc.DY = max(dc.DX, platform.TouchSlop), max(dc.DY, platform.TouchSlop)
 			ev.Clicks = s.clicks.Press(ev.Button, ev.X, ev.Y, t, dc)
 			// A menu the tap opens shows for it.
 			if s.w.press.event != 0 {
@@ -1139,9 +1219,14 @@ func initSurfaceCallbacks() {
 		}
 		return ctx
 	})
-	// The toplevel's draw signal, before GTK draws it: the window paints.
+	// The toplevel's draw signal, before GTK draws it: the window paints,
+	// with its paint context current.
 	cbWindowGLDamage = purego.NewCallback(func(widget, cr, data ptr) bool {
 		if w := b().window(data); w != nil {
+			if w.b.onX11 && pacing.Uncapped {
+				// The paint's swap waits for no refresh.
+				gl.UnsyncGLXSwaps()
+			}
 			w.damageGLPaint(cr)
 		}
 		return false
@@ -1275,6 +1360,13 @@ func initSurfaceCallbacks() {
 		}
 		return false
 	})
+	// GdkEventCrossing: x 40, y 48, mode 72, state 84 (64-bit GTK).
+	cbSurfaceEnter = purego.NewCallback(func(widget, event, data ptr) bool {
+		if s := b().surfaceOf(data); s != nil && field[int32](event, 72) == 0 {
+			s.send(platform.SurfaceEvent{Kind: platform.PointerMove, X: field[float64](event, 40), Y: field[float64](event, 48), Mods: gdkMods(field[uint32](event, 84))})
+		}
+		return false
+	})
 	// GdkEventCrossing: mode 72; only normal crossings leave.
 	cbSurfaceLeave = purego.NewCallback(func(widget, event, data ptr) bool {
 		if s := b().surfaceOf(data); s != nil && field[int32](event, 72) == 0 {
@@ -1290,10 +1382,17 @@ func initSurfaceCallbacks() {
 		s.send(scrollEvent(event, 0, 0))
 		return true
 	})
-	// The touchscreen's touches, before GTK's touch-event handler, and the
-	// touchpad's pinches, which have no signal of their own in GTK 3.
+	// The touchscreen's touches, before GTK's touch-event handler, the
+	// touchpad's pinches, which have no signal of their own in GTK 3, and
+	// the pointer's grab broken.
 	cbSurfaceGesture = purego.NewCallback(func(widget, event, data ptr) bool {
 		typ := field[int32](event, 0)
+		if typ == 35 {
+			if s := b().surfaceOf(data); s != nil {
+				s.grabBroken(event)
+			}
+			return false
+		}
 		if typ < 37 || typ > 40 && typ != 42 {
 			return false
 		}
@@ -1302,6 +1401,10 @@ func initSurfaceCallbacks() {
 			return false
 		}
 		if typ != 42 {
+			if typ == 37 {
+				// A touch gives the keyboard as a press does.
+				s.w.layerPressed()
+			}
 			// Taken here, the touch reaches no touch-event handler: GTK's
 			// own makes the first finger the mouse.
 			s.touchEvent(typ, event)
@@ -1330,18 +1433,13 @@ func initSurfaceCallbacks() {
 	})
 	cbSurfaceFocusIn = purego.NewCallback(func(widget, event, data ptr) bool {
 		if s := b().surfaceOf(data); s != nil {
-			if !s.rawInput() {
-				gtkIMContextFocusIn(s.im)
-			}
-			s.send(platform.SurfaceEvent{Kind: platform.SurfaceFocus})
+			s.focusIn()
 		}
 		return false
 	})
 	cbSurfaceFocusOut = purego.NewCallback(func(widget, event, data ptr) bool {
 		if s := b().surfaceOf(data); s != nil {
-			gtkIMContextFocusOut(s.im)
-			s.down.clear()
-			s.send(platform.SurfaceEvent{Kind: platform.SurfaceBlur})
+			s.focusOut()
 		}
 		return false
 	})

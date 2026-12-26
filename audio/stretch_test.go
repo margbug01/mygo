@@ -107,6 +107,7 @@ func TestPreservesPitch(t *testing.T) {
 		{"mono", sampleRate, []float64{220}},
 		{"stereo", sampleRate, []float64{200, 300}},
 		{"mono at 24 kHz", 24000, []float64{220}},
+		{"stereo at 96 kHz", 96000, []float64{200, 300}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := NewSound(tc.rate, len(tc.freqs), sine(tc.rate, 2, tc.freqs...))
@@ -332,5 +333,42 @@ func TestStretchAllocatesNothing(t *testing.T) {
 		}
 	}); n != 0 {
 		t.Errorf("%v allocations a buffer", n)
+	}
+}
+
+// A transient stretched at 2× must not be doubled into a short echo by falling
+// back to the earliest search offset when correlation is weak.
+func TestStretchTransientDoesNotEcho(t *testing.T) {
+	for _, name := range []string{"impulse", "burst"} {
+		t.Run(name, func(t *testing.T) {
+			setup(t)
+			input := make([]float32, sampleRate/4)
+			switch name {
+			case "impulse":
+				input[1200] = 0.8
+			case "burst":
+				for i := range 96 {
+					env := math.Sin(math.Pi * float64(i) / 95)
+					input[1152+i] = float32(0.8 * env * env * math.Sin(2*math.Pi*1200*float64(i)/sampleRate))
+				}
+			}
+			p := NewSound(sampleRate, 1, input).NewPlayer().SetPreservesPitch(true).SetSpeed(2)
+			p.Play()
+			out := render(sampleRate / 8)
+			attacks, last := 0, -121
+			for i := range len(out) / 2 {
+				x := max(out[2*i], -out[2*i])
+				if x < 0.02 {
+					continue
+				}
+				if i-last > 120 {
+					attacks++
+				}
+				last = i
+			}
+			if attacks != 1 {
+				t.Fatalf("%s at 2×: got %d attack groups, want 1", name, attacks)
+			}
+		})
 	}
 }

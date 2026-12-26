@@ -19,7 +19,9 @@ type AccessInfo struct {
 	// (aria-roledescription), as a "carousel" group; "" for the
 	// platform's name of Role.
 	RoleDescription string
-	// Bounds is the element's visible box, in the window's DIPs as Find's.
+	// Bounds is the element's visible box, clipped by the scroll containers
+	// and clips around it, in the window's DIPs as Find's; W or H is 0 when
+	// none of it shows (Offscreen).
 	Bounds Rect
 	// Checked is set on a check box, switch, radio button or menu item
 	// that is on, and on a toggle button pressed (aria-checked,
@@ -29,10 +31,11 @@ type AccessInfo struct {
 	// an item of a tree with children.
 	Expanded, Expandable bool
 	// Selected is set on the tab chosen, on the items of a tree and the
-	// rows of a list or a table chosen, and on the cells of a grid chosen
-	// with Checked (aria-selected), which are Selectable where their list
-	// or table chooses them; Multiselectable is set on a list or a table
-	// choosing several.
+	// rows of a list, a table or a grid chosen, and on the cells of a
+	// table or a grid chosen with Checked (aria-selected), which are
+	// Selectable where their list, table or grid chooses them;
+	// Multiselectable is set on a list, a table or a grid choosing
+	// several.
 	Selected, Selectable, Multiselectable bool
 	// Busy is set while the element's content is about to change
 	// (aria-busy).
@@ -57,9 +60,17 @@ type AccessInfo struct {
 	// controls (aria-controls), in the last frame, in the order Controls
 	// gave them: Access finds each.
 	Controls []string
-	// Vertical is set on a slider going up, and Segment on a segment of
-	// a segmented control or a group of toggles.
-	Vertical, Segment bool
+	// DescribedBy are the accessible names of the elements describing the
+	// element (aria-describedby), whose text Description holds, and
+	// ErrorMessage those of the elements holding its error
+	// (aria-errormessage), given while it is Invalid, in the order
+	// DescribedBy and ErrorMessage gave them.
+	DescribedBy, ErrorMessage []string
+	// Vertical is set on a slider going up, a separator running up and
+	// down, and an element told it is vertical (aria-orientation);
+	// Horizontal on one told it runs across (Orientation). Segment is set
+	// on a segment of a segmented control or a group of toggles.
+	Vertical, Horizontal, Segment bool
 	// Offscreen is set on an element built out of view, as the rows a
 	// list builds beyond its edges.
 	Offscreen bool
@@ -81,6 +92,16 @@ type AccessInfo struct {
 	// the size of the set, as a list's rows and the list have them; 0
 	// when not given.
 	PosInSet, SetSize int
+	// RowCount and ColumnCount are how many rows and columns a table or
+	// a grid has (aria-rowcount, aria-colcount), and RowIndex and
+	// ColumnIndex the place of a row or a cell among them, from 1
+	// (aria-rowindex, aria-colindex), as the app gave them; 0 when not
+	// given.
+	RowCount, ColumnCount, RowIndex, ColumnIndex int
+	// RowSpan and ColumnSpan are how many rows and columns a cell covers
+	// (aria-rowspan, aria-colspan), as its RowSpan and ColumnSpan set
+	// them; 0 for one.
+	RowSpan, ColumnSpan int
 	// Min, Max and Now are the range and the value of a slider, progress
 	// bar, meter or stepper (aria-valuemin, -valuemax and -valuenow), Now
 	// below Min for progress of unknown length; Step is how far the keys
@@ -107,9 +128,43 @@ func (t *Tester) AccessByRole(r Role, name string) (AccessInfo, bool) {
 	})
 }
 
+// AccessAll returns what assistive technology sees of every element of
+// the last frame, in the order screen readers read them, as Access gives
+// each: to check what a whole view tells screen readers, as that every
+// control has a name.
+//
+//	for _, a := range tt.AccessAll() {
+//		if a.Role == ui.RoleButton && a.Name == "" {
+//			t.Errorf("a button at %v has no name", a.Bounds)
+//		}
+//	}
+func (t *Tester) AccessAll() []AccessInfo {
+	var all []AccessInfo
+	t.accessEach(func(_ Role, _ *platform.AccessNode, info func() AccessInfo) bool {
+		all = append(all, info())
+		return true
+	})
+	return all
+}
+
 // access describes the last frame as it would for assistive technology,
 // and returns the first node that match takes, given its role.
 func (t *Tester) access(match func(r Role, n *platform.AccessNode) bool) (AccessInfo, bool) {
+	var found AccessInfo
+	ok := false
+	t.accessEach(func(r Role, n *platform.AccessNode, info func() AccessInfo) bool {
+		if match(r, n) {
+			found, ok = info(), true
+		}
+		return !ok
+	})
+	return found, ok
+}
+
+// accessEach describes the last frame as it would for assistive
+// technology, and calls fn with each node in reading order, its role and
+// what info returns of it, until fn returns false.
+func (t *Tester) accessEach(fn func(r Role, n *platform.AccessNode, info func() AccessInfo) bool) {
 	// Reading the window's focus would have its next change rebuild the
 	// frame.
 	defer func(read bool) { t.rt.focusRead = read }(t.rt.focusRead)
@@ -117,10 +172,19 @@ func (t *Tester) access(match func(r Role, n *platform.AccessNode) bool) (Access
 	// The roles elements were given, by their IDs: several may share a
 	// node's role, as a list box and a list do.
 	given := map[uint64]Role{}
+	boundsID := map[uint64]uint64{}
 	var walk func(e *node)
 	walk = func(e *node) {
 		if e.role > RoleNone {
-			given[e.id] = e.role
+			// But for a List's rows in a table or a grid, which are seen
+			// as its rows. Roles the node's roles do not follow in order,
+			// as RoleListBox and RoleDeletion, stay as they were given.
+			if r, ok := e.accessRole(); ok && !(e.role == RoleListItem && r == platform.RoleRow) {
+				given[e.id] = e.role
+			}
+		}
+		if b := accessBoundsNode(e); b != e {
+			boundsID[e.id] = b.id
 		}
 		for ch := e.first; ch != nil; ch = ch.next {
 			walk(ch)
@@ -135,23 +199,84 @@ func (t *Tester) access(match func(r Role, n *platform.AccessNode) bool) (Access
 		if !ok {
 			// One the role of what it does: a text, a button, a group…,
 			// which follow RoleGroup in the order of the node's roles
-			// (accessRole).
-			r = Role(n.Role) + RoleGroup
+			// (accessRole), or a node an element added (AccessChildren).
+			r = roleOfNode(n.Role)
 		}
-		if match(r, n) {
+		info := func() AccessInfo {
 			a := accessInfoOf(r, n, tree.Focus)
-			for _, id := range n.Controls {
-				for j := range tree.Nodes {
-					if tree.Nodes[j].ID == id {
-						a.Controls = append(a.Controls, tree.Nodes[j].Label)
-						break
+			sid := n.ID
+			if mapped, ok := boundsID[sid]; ok {
+				sid = mapped
+			}
+			if s := t.rt.states[sid]; s != nil {
+				a.Bounds = t.rt.windowRect(Rect{s.vx, s.vy, s.vw, s.vh})
+			} else {
+				a.Bounds = t.rt.clippedAccessBounds(tree, n, a.Bounds)
+			}
+			names := func(ids []uint64) []string {
+				var out []string
+				for _, id := range ids {
+					for j := range tree.Nodes {
+						if tree.Nodes[j].ID == id {
+							out = append(out, tree.Nodes[j].Label)
+							break
+						}
 					}
 				}
+				return out
 			}
-			return a, true
+			a.Controls, a.DescribedBy, a.ErrorMessage = names(n.Controls), names(n.DescribedBy), names(n.ErrorMessage)
+			return a
+		}
+		if !fn(r, n, info) {
+			return
 		}
 	}
-	return AccessInfo{}, false
+}
+
+// clippedAccessBounds clips a synthetic node's bounds (one without element
+// state of its own, such as AccessChildren or a web view's page node) to
+// the visible clip around it in the window's DIPs.
+func (rt *engine) clippedAccessBounds(tree *platform.AccessTree, n *platform.AccessNode, bounds Rect) Rect {
+	if n.WebView != nil {
+		if s := rt.states[n.ID^pageNodeID]; s != nil {
+			return intersect(bounds, rt.windowRect(rt.accessClip(s)))
+		}
+	}
+	for p := n.Parent; p >= 0 && p < len(tree.Nodes); p = tree.Nodes[p].Parent {
+		if s := rt.states[tree.Nodes[p].ID]; s != nil {
+			return intersect(bounds, rt.windowRect(rt.accessClip(s)))
+		}
+	}
+	w, h, _ := rt.size()
+	return intersect(bounds, rt.windowRect(Rect{0, 0, w, h}))
+}
+
+// accessClip returns the visible clip rectangle for s and its children in
+// content DIPs.
+func (rt *engine) accessClip(s *state) Rect {
+	if s.invisible {
+		return Rect{s.vx, s.vy, 0, 0}
+	}
+	w, h, _ := rt.size()
+	clip := Rect{0, 0, w, h}
+	if s.clips {
+		clip = intersect(clip, transformRect(s.world, s.clipRect))
+	}
+	if s.selfClips {
+		clip = intersect(clip, transformRect(s.world, s.selfClip))
+	}
+	return rt.clipAncestors(s, clip, [4]float32{})
+}
+
+// roleOfNode returns the Role of a node's role: those up to RoleTreeGrid
+// follow RoleGroup in the same order, and those after it RoleOption, as
+// the node's roles have no list box nor option of their own.
+func roleOfNode(r platform.AccessRole) Role {
+	if r >= platform.RoleDeletion {
+		return Role(r-platform.RoleDeletion) + RoleDeletion
+	}
+	return Role(r) + RoleGroup
 }
 
 // accessInfoOf returns what n tells of an element of role r, in the tree
@@ -202,6 +327,7 @@ func accessInfoOf(r Role, n *platform.AccessNode, focus uint64) AccessInfo {
 		Sort:            sort,
 		HasPopup:        Popup(n.HasPopup),
 		Vertical:        s&platform.AccessVertical != 0,
+		Horizontal:      s&platform.AccessHorizontal != 0,
 		Segment:         s&platform.AccessSegment != 0,
 		Offscreen:       s&platform.AccessOffscreen != 0,
 		Current:         Current(n.Current),
@@ -210,6 +336,12 @@ func accessInfoOf(r Role, n *platform.AccessNode, focus uint64) AccessInfo {
 		Level:           n.Level,
 		PosInSet:        n.PosInSet,
 		SetSize:         n.SetSize,
+		RowCount:        n.RowCount,
+		ColumnCount:     n.ColCount,
+		RowIndex:        n.RowIndex,
+		ColumnIndex:     n.ColIndex,
+		RowSpan:         n.RowSpan,
+		ColumnSpan:      n.ColSpan,
 		Min:             n.Min,
 		Max:             n.Max,
 		Now:             n.Now,

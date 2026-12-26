@@ -8,6 +8,55 @@ import (
 // voices are the voices playing, or fading out, under mu.
 var voices []*voice
 
+// The rates the output may open at: what the system's devices take.
+const (
+	minRate = 8000
+	maxRate = 192000
+)
+
+// primaryGen counts the players marked primary, so that the last one
+// marked is the one that counts.
+var primaryGen int64
+
+// nextPrimary counts a player marked primary.
+func nextPrimary() int64 {
+	primaryGen++
+	return primaryGen
+}
+
+// primaryRateLocked returns the rate of the voice the app marked primary
+// last, or 0 when none of them plays.
+func primaryRateLocked() int {
+	var last int64
+	rate := 0
+	for _, v := range voices {
+		if v.active && v.primary && v.primaryAt > last {
+			last, rate = v.primaryAt, int(v.rate)
+		}
+	}
+	if rate < minRate || rate > maxRate {
+		return 0
+	}
+	return rate
+}
+
+// wantedRateLocked returns the rate the output should play at: the rate of
+// the voice the app marked primary, or of the voice that started it, or 0
+// when nothing plays.
+func wantedRateLocked() int {
+	if r := primaryRateLocked(); r != 0 {
+		return r
+	}
+	for _, v := range voices {
+		if v.active {
+			if r := int(v.rate); r >= minRate && r <= maxRate {
+				return r
+			}
+		}
+	}
+	return 0
+}
+
 // The output's clock, under mu: the frames mixed so far, how many of the
 // latest the device holds, not heard yet, and how many it holds at most.
 var (
@@ -41,7 +90,7 @@ type source interface {
 	// a stream decodes, where it is false. It goes on from the start when
 	// looping.
 	read(dst []float32) (n int, ended bool)
-	seek(frame int64)
+	seek(frame int64, clearErr bool)
 	// setLoop sets whether the source loops, from frame start to end
 	// (0 for its end).
 	setLoop(loop bool, start, end int64)
@@ -55,6 +104,10 @@ type voice struct {
 	rate   float64
 	mono   bool
 	length int64 // frames, or -1
+
+	// The app marked this voice primary: the output plays at its rate.
+	primary   bool
+	primaryAt int64 // which mark came last: the one that counts
 
 	playing bool // as the API sees it
 	active  bool // in voices, which it stays in while fading out
@@ -72,12 +125,19 @@ type voice struct {
 	loop               bool
 	loopStart, loopEnd int64 // frames, loopEnd 0 for the end
 
-	// The four source frames the output is interpolated between, the
-	// second at idx, and how far the output is past it.
-	hist  [4][2]float32
+	// The source frames around the output, stereo: frame f at f mod
+	// ringFrames, and again ringFrames after, so that any ringFrames in a
+	// row are in a row. The output is phase past frame idx, and head is
+	// the frame that comes in next, as far ahead as the interpolation
+	// reaches.
+	ring  [][2]float32
 	idx   int64
 	phase float64
+	head  int64
 	end   int64 // the frame after the last, once the source ended, or -1
+
+	// The sinc's weights while the voice downsamples.
+	bank sincBank
 
 	in    []float32 // frames read from the source and not yet used
 	inPos int
@@ -108,10 +168,9 @@ type mark struct {
 // reset starts the voice over at frame f of its source, which the caller
 // has moved there.
 func (v *voice) reset(f int64) {
-	v.hist = [4][2]float32{}
-	// Three frames come in before the first output: the second is f.
-	v.idx = f - 3
-	v.phase = 3
+	// Silence before f.
+	clear(v.ring)
+	v.idx, v.phase, v.head = f, 0, f
 	v.end = -1
 	v.inPos, v.inLen = 0, 0
 	if v.st != nil {
@@ -128,7 +187,8 @@ func (v *voice) ended() bool { return v.end >= 0 && v.idx >= v.end }
 // loop's end.
 func (v *voice) at() float64 {
 	if st := v.st; st != nil {
-		return st.tags[1] + v.phase*(st.tags[2]-st.tags[1])
+		a := st.tags[v.idx&(ringFrames-1)]
+		return a + v.phase*(st.tags[(v.idx+1)&(ringFrames-1)]-a)
 	}
 	return float64(v.idx) + v.phase
 }
@@ -141,10 +201,11 @@ func (v *voice) stretch() {
 		ch = 1
 	}
 	st := newStretcher(int(v.rate), ch)
-	// The frame coming in next is at idx+3, and the second of hist at idx.
-	st.reset(v.idx+3, true)
-	for k := range st.tags {
-		st.tags[k] = float64(v.idx - 1 + int64(k))
+	// The frame coming in next is at head, and those in the ring at
+	// themselves.
+	st.reset(v.head, true)
+	for f := v.idx; f < v.head; f++ {
+		st.tags[f&(ringFrames-1)] = float64(f)
 	}
 	st.n = copy(st.buf, v.in[v.inPos:v.inLen]) / ch
 	st.rd += int64(st.n)
@@ -214,20 +275,23 @@ func (v *voice) close() {
 	v.src.close()
 }
 
-// next shifts in the source's next frame, and reports false while a stream
-// has none decoded yet.
+// next takes in the source's next frame, at head, and reports false while
+// a stream has none decoded yet.
 func (v *voice) next() bool {
 	ch := 2
 	if v.mono {
 		ch = 1
 	}
+	if v.ring == nil {
+		v.ring = make([][2]float32, 2*ringFrames)
+	}
 	if v.inPos >= v.inLen {
 		if v.end >= 0 {
 			// Past the end, silence.
-			v.shift(0, 0)
 			if v.st != nil {
-				v.st.push(v.st.next)
+				v.st.push(v.head, v.st.next)
 			}
+			v.push(0, 0)
 			return true
 		}
 		var n int
@@ -245,12 +309,11 @@ func (v *voice) next() bool {
 			if !ended {
 				return false
 			}
-			// The frame coming in would be at idx+3.
-			v.end = v.idx + 3
-			v.shift(0, 0)
+			v.end = v.head
 			if v.st != nil {
-				v.st.push(v.st.next)
+				v.st.push(v.head, v.st.next)
 			}
+			v.push(0, 0)
 			return true
 		}
 	}
@@ -260,17 +323,19 @@ func (v *voice) next() bool {
 		r = v.in[v.inPos+1]
 	}
 	if st := v.st; st != nil {
-		st.push(st.tag0 + float64(v.inPos/ch)*st.tagStep)
+		st.push(v.head, st.tag0+float64(v.inPos/ch)*st.tagStep)
 	}
 	v.inPos += ch
-	v.shift(l, r)
+	v.push(l, r)
 	return true
 }
 
-func (v *voice) shift(l, r float32) {
-	v.hist[0], v.hist[1], v.hist[2] = v.hist[1], v.hist[2], v.hist[3]
-	v.hist[3] = [2]float32{l, r}
-	v.idx++
+// push puts frame head into the ring.
+func (v *voice) push(l, r float32) {
+	k := v.head & (ringFrames - 1)
+	v.ring[k] = [2]float32{l, r}
+	v.ring[k+ringFrames] = [2]float32{l, r}
+	v.head++
 }
 
 // gains returns the matrix of the voice's volume and pan, and the master
@@ -317,30 +382,38 @@ func (v *voice) retarget(t [4]float32) {
 // mix adds the voice's next frames to out, which the output mixes from
 // its frame at, and reports whether it is still active: false once at its
 // end, or faded out.
-func (v *voice) mix(out []float32, master float64, at, heard int64) bool {
+func (v *voice) mix(out []float32, master float64, at, heard int64, rate int) bool {
 	v.mark(at, heard)
-	n, ok := v.play(out, master)
+	n, ok := v.play(out, master, rate)
 	v.mark(at+int64(n), heard)
 	return ok
 }
 
 // play adds the voice's next frames to out and returns how many it moved
 // through its source for, and whether it is still active.
-func (v *voice) play(out []float32, master float64) (int, bool) {
+func (v *voice) play(out []float32, master float64, rate int) (int, bool) {
 	v.retarget(v.gains(master))
-	step := v.rate / sampleRate * v.speed
+	step := v.rate / float64(rate) * v.speed
 	if v.st != nil && v.st.on {
 		// Stretched to the speed already.
-		step = v.rate / sampleRate
+		step = v.rate / float64(rate)
+	}
+	// The spline reaches 2 frames ahead, the sinc further the faster.
+	reach := 2
+	if step > 1 {
+		v.bank.set(step)
+		reach = v.bank.reach
 	}
 	for i := 0; i < len(out); i += 2 {
-		for v.phase >= 1 {
+		n := int64(v.phase)
+		for v.head <= v.idx+n+int64(reach) {
 			if !v.next() {
 				// The stream is late: silence until it catches up.
 				return i / 2, true
 			}
-			v.phase--
 		}
+		v.idx += n
+		v.phase -= float64(n)
 		if v.ended() {
 			v.atEnd = v.atEnd || v.playing
 			v.playing = false
@@ -358,7 +431,12 @@ func (v *voice) play(out []float32, master float64) (int, bool) {
 			// Faded out.
 			return i / 2, false
 		}
-		l, r := v.sample()
+		var l, r float32
+		if step > 1 {
+			l, r = v.sinc()
+		} else {
+			l, r = v.sample()
+		}
 		out[i] += l*v.gain[0] + r*v.gain[2]
 		out[i+1] += l*v.gain[1] + r*v.gain[3]
 		v.phase += step
@@ -366,11 +444,12 @@ func (v *voice) play(out []float32, master float64) (int, bool) {
 	return len(out) / 2, true
 }
 
-// sample interpolates between the second and third frames with a
-// Catmull-Rom spline.
+// sample interpolates between frames idx and idx+1 with a Catmull-Rom
+// spline through the frames either side.
 func (v *voice) sample() (l, r float32) {
 	t := float32(v.phase)
-	h := &v.hist
+	o := (v.idx - 1) & (ringFrames - 1)
+	h := v.ring[o : o+4]
 	cr := func(p0, p1, p2, p3 float32) float32 {
 		return p1 + 0.5*t*(p2-p0+t*(2*p0-5*p1+4*p2-p3+t*(3*(p1-p2)+p3-p0)))
 	}
@@ -382,16 +461,16 @@ func (v *voice) sample() (l, r float32) {
 func mix(out []float32) bool {
 	mu.Lock()
 	defer mu.Unlock()
-	return mixLocked(out)
+	return mixLocked(out, sampleRate)
 }
 
-// mixLocked is mix, under mu.
-func mixLocked(out []float32) bool {
+// mixLocked is mix, under mu, at the rate the output plays at.
+func mixLocked(out []float32, rate int) bool {
 	clear(out)
 	at, h := mixed, heard()
 	n := 0
 	for _, v := range voices {
-		if v.closed || !v.mix(out, volume, at, h) {
+		if v.closed || !v.mix(out, volume, at, h, rate) {
 			if v.atEnd {
 				v.atEnd = false
 				for _, l := range v.onEnd {

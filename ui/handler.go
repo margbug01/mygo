@@ -44,7 +44,8 @@ const (
 	// the pointer's moves and its release come to it wherever they are,
 	// and the release comes when the window loses the keyboard too, or
 	// once a frame builds the element no more, as when the press moved it
-	// into another container.
+	// into another container, or when the system cancels the press: those
+	// releases are Canceled.
 	InputPointerDown
 	InputPointerUp
 	// InputPointerMove reports the pointer at X, Y, with Button held, or
@@ -64,7 +65,8 @@ const (
 	// macOS, Linux on Wayland and browsers report pinches; Windows reports
 	// them as scrolling with Ctrl held, so there a touchpad's scrolling
 	// with Ctrl held comes as InputZoom too, and a mouse wheel's notches
-	// as InputScroll with Ctrl in Mods.
+	// as InputScroll with Ctrl in Mods. One the element leaves goes to the
+	// handlers around it, as InputScroll does.
 	InputZoom
 )
 
@@ -94,6 +96,18 @@ type InputEvent struct {
 	// middle.
 	Button int
 	Clicks int
+	// Canceled marks an InputPointerUp that ends the press without the
+	// pointer letting go, as Pointer Events' pointercancel: the system
+	// took the press (a browser's pointercancel, as a touch turns into
+	// the page's scrolling, the window losing the mouse capture or the
+	// pointer's grab, a menu taking the release), the window lost the
+	// keyboard, or a frame built the element no more. The release still
+	// comes, so that what the press holds lets go, but it is no
+	// completed gesture: undo what the press began rather than commit it,
+	// as a tap, a drop or the end of a scrub. Elements that ask about
+	// their input as they are built get no click of it (Clicked,
+	// RightClicked), no drop (Drop) and no end of a drag (DragEnded).
+	Canceled bool
 	// Pointer is the device of InputPointerDown, InputPointerUp and
 	// InputPointerMove, and Pressure how hard it presses, from 0 to 1, as
 	// Pointer Events' pointerType and pressure: a pen's or a finger's
@@ -107,8 +121,9 @@ type InputEvent struct {
 	DX, DY   float32
 	Precise  bool
 	Momentum bool
-	// Scale is what InputZoom zooms by.
-	Scale float32
+	// Scale is what InputZoom zooms by, and Rotation the radians clockwise
+	// two fingers turned, on touch screens.
+	Scale, Rotation float32
 	// Start and End are the runes InputSelect selects.
 	Start, End int
 	// Time is when the event came, by the clock of the window's frames
@@ -166,7 +181,11 @@ func (e *node) ObserveInput(fn func(ev InputEvent)) *node {
 // TextCaret has the element take text from the system's input methods
 // while it has the keyboard focus, with their composition at r, the caret,
 // relative to the element's box: candidate windows show there. Its
-// InputText and Compose events (HandleInput) bring the text.
+// InputText and Compose events (HandleInput) bring the text. A key that
+// types text comes first, as InputKeyDown, and its text after it even when
+// fn took the key: the input method has it, which an Option chord types a
+// character with on macOS (Option+F, ƒ), so an element acting on such a
+// key itself drops the InputText that follows it.
 func (e *node) TextCaret(r Rect) *node {
 	e.caret, e.takesText = r, true
 	return e
@@ -278,7 +297,7 @@ func (rt *engine) observe(chain []uint64, ev InputEvent) {
 // focusHandler returns the state of the focused element when it handles
 // its input.
 func (rt *engine) focusHandler() *state {
-	if s := rt.states[rt.focused]; s != nil && s.input != nil && rt.windowFocus() {
+	if s := rt.states[rt.focused]; s != nil && s.input != nil && s.flags&flagDisabled == 0 && rt.windowFocus() {
 		return s
 	}
 	return nil
