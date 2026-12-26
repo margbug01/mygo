@@ -42,6 +42,7 @@ var (
 	gstElementFactoryMake    func(factory, name string) uintptr
 	gstElementSetState       func(el uintptr, state int32) int32
 	gstElementGetBus         func(el uintptr) uintptr
+	gstBusSetFlushing        func(bus uintptr, flushing bool)
 	gstBusTimedPopFiltered   func(bus uintptr, timeout uint64, types uint32) uintptr
 	gstMessageParseError     func(msg uintptr, err, debug *uintptr)
 	gstMessageParseBuffering func(msg uintptr, percent *int32)
@@ -182,6 +183,9 @@ func loadGStreamer() error {
 		purego.RegisterLibFunc(&gstElementFactoryMake, gst, "gst_element_factory_make")
 		purego.RegisterLibFunc(&gstElementSetState, gst, "gst_element_set_state")
 		purego.RegisterLibFunc(&gstElementGetBus, gst, "gst_element_get_bus")
+		if sym, err := purego.Dlsym(gst, "gst_bus_set_flushing"); err == nil && sym != 0 {
+			purego.RegisterLibFunc(&gstBusSetFlushing, gst, "gst_bus_set_flushing")
+		}
 		purego.RegisterLibFunc(&gstBusTimedPopFiltered, gst, "gst_bus_timed_pop_filtered")
 		purego.RegisterLibFunc(&gstMessageParseError, gst, "gst_message_parse_error")
 		purego.RegisterLibFunc(&gstMessageParseBuffering, gst, "gst_message_parse_buffering")
@@ -333,6 +337,17 @@ type gstEngine struct {
 	closed     bool
 	lastPosNs  int64
 	durationNs int64
+
+	// Cached caps metadata for the pull goroutine.
+	lastCaps   uintptr
+	capsW      int
+	capsH      int
+	capsRng    uint32
+	capsMatrix uint32
+	capsFpsN   int32
+	capsFpsD   int32
+	capsOffset [2]uintptr
+	capsStride [2]int
 }
 
 // gstFrame is a frame of the ring: NV12 planes in Go memory.
@@ -481,17 +496,26 @@ func (e *gstEngine) take(sample uintptr) {
 	if buf == 0 || caps == 0 {
 		return
 	}
-	info := gstVideoInfoNew()
-	defer gstVideoInfoFree(info)
-	if !gstVideoInfoFromCaps(info, caps) {
-		return
+	if caps != e.lastCaps {
+		info := gstVideoInfoNew()
+		ok := gstVideoInfoFromCaps(info, caps)
+		if !ok {
+			gstVideoInfoFree(info)
+			return
+		}
+		vi := unsafe.Slice((*byte)(cptr(info)), 152)
+		e.capsW, e.capsH = int(int32(le32(vi[16:]))), int(int32(le32(vi[20:])))
+		e.capsRng, e.capsMatrix = le32(vi[40:]), le32(vi[44:])
+		e.capsFpsN, e.capsFpsD = int32(le32(vi[64:])), int32(le32(vi[68:]))
+		e.capsOffset = [2]uintptr{uintptr(le64(vi[72:])), uintptr(le64(vi[80:]))}
+		e.capsStride = [2]int{int(int32(le32(vi[104:]))), int(int32(le32(vi[108:])))}
+		gstVideoInfoFree(info)
+		e.lastCaps = caps
 	}
-	vi := unsafe.Slice((*byte)(cptr(info)), 152)
-	w, h := int(int32(le32(vi[16:]))), int(int32(le32(vi[20:])))
-	rng, matrix := le32(vi[40:]), le32(vi[44:])
-	fpsN, fpsD := int32(le32(vi[64:])), int32(le32(vi[68:]))
-	offset := [2]uintptr{uintptr(le64(vi[72:])), uintptr(le64(vi[80:]))}
-	stride := [2]int{int(int32(le32(vi[104:]))), int(int32(le32(vi[108:])))}
+	w, h := e.capsW, e.capsH
+	rng, matrix := e.capsRng, e.capsMatrix
+	fpsN, fpsD := e.capsFpsN, e.capsFpsD
+	offset, stride := e.capsOffset, e.capsStride
 	if meta := gstBufferGetVideoMeta(buf); meta != 0 {
 		m := unsafe.Slice((*byte)(cptr(meta)), 96)
 		offset = [2]uintptr{uintptr(le64(m[48:])), uintptr(le64(m[56:]))}
@@ -532,9 +556,7 @@ func (e *gstEngine) take(sample uintptr) {
 			s.Planes[p].Pix = make([]byte, n)
 		}
 		dst := s.Planes[p].Pix[:n]
-		for y := range pl.rows {
-			copy(dst[y*pl.rowBytes:][:pl.rowBytes], data[offset[p]+uintptr(y*stride[p]):][:pl.rowBytes])
-		}
+		copyPlane(dst, data[offset[p]:], pl.rowBytes, stride[p], pl.rows)
 		s.Planes[p] = scene.Plane{Pix: dst, Stride: pl.rowBytes}
 	}
 
@@ -575,6 +597,19 @@ func le32(b []byte) uint32 {
 	return uint32(b[0]) | uint32(b[1])<<8 | uint32(b[2])<<16 | uint32(b[3])<<24
 }
 func le64(b []byte) uint64 { return uint64(le32(b)) | uint64(le32(b[4:]))<<32 }
+
+func copyPlane(dst, src []byte, rowBytes, stride, rows int) {
+	if rowBytes <= 0 || rows <= 0 {
+		return
+	}
+	if stride == rowBytes {
+		copy(dst[:rowBytes*rows], src[:rowBytes*rows])
+		return
+	}
+	for y := range rows {
+		copy(dst[y*rowBytes:][:rowBytes], src[y*stride:][:rowBytes])
+	}
+}
 
 // messages reads what the pipeline reports: that it prerolled, its end,
 // an error, a stream's buffering.
@@ -979,6 +1014,9 @@ func (e *gstEngine) Close() error {
 		unseenPlayers.Delete(p)
 	}
 	close(e.quit)
+	if gstBusSetFlushing != nil && e.bus != 0 {
+		gstBusSetFlushing(e.bus, true)
+	}
 	e.done.Wait()
 	gstElementSetState(e.pipe, gstStateNull)
 	e.free()
