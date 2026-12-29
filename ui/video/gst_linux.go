@@ -669,7 +669,7 @@ func (e *gstEngine) handle(msg uintptr, kind uint32) {
 			// demuxer dropped: it never was ready, and fails, as with
 			// AVFoundation. One that loops would play again with none.
 			e.state, e.err = media.Failed, errors.New("video: the system played the video to its end without a picture")
-			e.applyState()
+			e.setState(gstStatePaused)
 			break
 		}
 		if e.loop {
@@ -797,11 +797,15 @@ func goString(p *byte) string {
 // on a thread of GStreamer's, and a pause asked for meanwhile, as a
 // player paused as soon as it shows its first picture is, could leave it
 // waiting for good for a preroll that never came, its seeks with it.
+//
+// A pipeline that failed is left as it is until Close: a pause of it can
+// block for good, and with it whoever waits for e.mu, as the window's thread
+// does for Position.
 func (e *gstEngine) applyState() {
-	if e.closed {
+	if e.closed || e.state == media.Failed {
 		return
 	}
-	if e.wantPlay && !e.buffering && e.state != media.Ended && e.state != media.Failed {
+	if e.wantPlay && !e.buffering && e.state != media.Ended {
 		if e.prerolled && !e.seeking && !e.changing {
 			e.setState(gstStatePlaying)
 		}
@@ -956,7 +960,7 @@ func (e *gstEngine) Seek(d time.Duration) {
 // again and goes on to play by itself, as one asked to play while it
 // prerolls does (applyState). It plays again once the seek ended.
 func (e *gstEngine) seekLocked(d time.Duration) {
-	if e.closed {
+	if e.closed || e.state == media.Failed {
 		return
 	}
 	e.seekTo, e.seekSet = d, true
