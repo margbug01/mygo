@@ -27,8 +27,9 @@ type Surface struct {
 	// while the image shows the surface; renderers keep what they made of
 	// it until the GPU read it.
 	Native uintptr
-	// MapNV12 accesses the decoder buffer only for snapshots or software upload.
-	MapNV12    func(func([2]Plane))
+	// MapNV12 pins a decoder buffer while tryImport runs. If absent or
+	// unsuccessful, it maps the planes for the duration of upload instead.
+	MapNV12    func(tryImport func() bool, upload func([2]Plane)) bool
 	DMAOffsets [2]uintptr
 	// NativeID identifies Native's texture among all those the producers
 	// of an app ever share, which renderers open once: a handle's number
@@ -101,7 +102,7 @@ func clamp01(v float32) float32 { return min(max(v, 0), 1) }
 func (s *Surface) RGBA(dst []byte, w, h int) []byte {
 	if s.MapNV12 != nil {
 		var out []byte
-		s.MapNV12(func(planes [2]Plane) {
+		s.MapNV12(nil, func(planes [2]Plane) {
 			frame := Surface{Format: SurfaceNV12, Matrix: s.Matrix, Planes: planes}
 			out = frame.RGBA(dst, w, h)
 		})

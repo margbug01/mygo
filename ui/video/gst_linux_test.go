@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -242,5 +243,83 @@ func TestEndsWithoutPicture(t *testing.T) {
 				t.Errorf("after Play: playing %v, ended %v", p.Playing(), p.Ended())
 			}
 		})
+	}
+}
+
+func TestGstUnseenPowerSave(t *testing.T) {
+	eng, err := newEngine(source{data: rgbWebM})
+	if err != nil {
+		t.Skip(err)
+	}
+	defer eng.Close()
+	e := eng.(*gstEngine)
+
+	var hits atomic.Int32
+	e.setOnUnseen(func() { hits.Add(1) })
+	e.Play()
+
+	wait.Until(t, "gstEngine becomes ready", func() bool {
+		st, err := e.State()
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.mu.Lock()
+		prerolled := e.prerolled && e.playing && e.changed
+		e.mu.Unlock()
+		return st == media.Ready && prerolled
+	})
+
+	// Consuming the frame clears changed/waitsSince, so static video does not
+	// enter unseen even if no new frame arrives for > gstUnseenGrace.
+	e.Frame(time.Now())
+	if e.checkUnseen() {
+		t.Fatal("expected consumed frame not to enter unseen power-save")
+	}
+
+	// Simulate an unconsumed frame waiting past gstUnseenGrace.
+	e.mu.Lock()
+	e.changed = true
+	e.waitsSince = time.Now().Add(-gstUnseenGrace - time.Second)
+	e.mu.Unlock()
+	wait.Until(t, "gstEngine enters unseen power-save", func() bool {
+		return e.unseenNow() && hits.Load() == 1
+	})
+
+	e.Frame(time.Now())
+	if e.unseenNow() {
+		t.Fatal("expected Frame() to clear unseen power-save state")
+	}
+}
+
+func TestCopyPlane(t *testing.T) {
+	t.Parallel()
+	// Contiguous (stride == rowBytes)
+	src := []byte{1, 2, 3, 4, 5, 6}
+	dst := make([]byte, 6)
+	copyPlane(dst, src, 3, 3, 2)
+	if !bytes.Equal(dst, src) {
+		t.Fatalf("contiguous copyPlane = %v, want %v", dst, src)
+	}
+
+	// Strided (stride > rowBytes)
+	srcStrided := []byte{1, 2, 3, 99, 4, 5, 6, 99}
+	dstStrided := make([]byte, 6)
+	copyPlane(dstStrided, srcStrided, 3, 4, 2)
+	if !bytes.Equal(dstStrided, []byte{1, 2, 3, 4, 5, 6}) {
+		t.Fatalf("strided copyPlane = %v, want [1 2 3 4 5 6]", dstStrided)
+	}
+}
+
+func TestGstVolumeBoost(t *testing.T) {
+	if SetVolumeBoost(nil, 2.0) {
+		t.Fatal("SetVolumeBoost(nil) = true, want false")
+	}
+	p, err := OpenData(rgbWebM)
+	if err != nil {
+		t.Skip(err)
+	}
+	defer p.Close()
+	if !SetVolumeBoost(p, 2.5) {
+		t.Fatal("SetVolumeBoost(p, 2.5) = false, want true on Linux GStreamer")
 	}
 }
