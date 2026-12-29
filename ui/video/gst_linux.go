@@ -23,9 +23,8 @@ import (
 // (in hardware through VA-API where its plugins are installed), plays the
 // sound and keeps the clock, with an appsink as its video sink taking
 // NV12. The appsink hands each frame over as its time comes, on the clock
-// the sound plays by; a goroutine of the engine's takes it, copies its
-// planes into memory of its own, 1.5 bytes a pixel, and wakes the window,
-// whose renderer uploads them as they are and converts them in its
+// the sound plays by. Retain the decoder buffer so EGL can import its
+// two planes directly. The renderer converts YUV to RGB in the
 // shader. Another goroutine reads the pipeline's messages. No GLib
 // callback is made, so nothing of Go runs on GStreamer's threads.
 //
@@ -43,6 +42,11 @@ var (
 	gstBusTimedPopFiltered   func(bus uintptr, timeout uint64, types uint32) uintptr
 	gstMessageParseError     func(msg uintptr, err, debug *uintptr)
 	gstMessageParseBuffering func(msg uintptr, percent *int32)
+	gstRef                   func(uintptr) uintptr
+	gstPeek                  func(uintptr, uint32) uintptr
+	gstIsDMA                 func(uintptr) bool
+	gstFD                    func(uintptr) int32
+	gstSizes                 func(uintptr, *uintptr, *uintptr) uintptr
 	gstMiniObjectUnref       func(obj uintptr)
 	gstObjectUnref           func(obj uintptr)
 	gstElementSeek           func(el uintptr, rate float64, format, flags, startType int32, start int64, stopType int32, stop int64) bool
@@ -161,8 +165,8 @@ type gstMapInfo struct {
 
 func loadGStreamer() error {
 	gstOnce.Do(func() {
-		var libs [5]uintptr
-		for i, name := range []string{"libgstreamer-1.0.so.0", "libgstapp-1.0.so.0", "libgstvideo-1.0.so.0", "libgobject-2.0.so.0", "libglib-2.0.so.0"} {
+		var libs [6]uintptr
+		for i, name := range []string{"libgstreamer-1.0.so.0", "libgstapp-1.0.so.0", "libgstvideo-1.0.so.0", "libgobject-2.0.so.0", "libglib-2.0.so.0", "libgstallocators-1.0.so.0"} {
 			h, err := purego.Dlopen(name, purego.RTLD_NOW|purego.RTLD_GLOBAL)
 			if err != nil {
 				gstErr = fmt.Errorf("%w: %v", ErrUnsupported, err)
@@ -176,6 +180,11 @@ func loadGStreamer() error {
 			}
 		}()
 		gst, app, video, gobject, glib := libs[0], libs[1], libs[2], libs[3], libs[4]
+		purego.RegisterLibFunc(&gstRef, gst, "gst_mini_object_ref")
+		purego.RegisterLibFunc(&gstPeek, gst, "gst_buffer_peek_memory")
+		purego.RegisterLibFunc(&gstSizes, gst, "gst_memory_get_sizes")
+		purego.RegisterLibFunc(&gstIsDMA, libs[5], "gst_is_dmabuf_memory")
+		purego.RegisterLibFunc(&gstFD, libs[5], "gst_dmabuf_memory_get_fd")
 		purego.RegisterLibFunc(&gstInit, gst, "gst_init")
 		purego.RegisterLibFunc(&gstElementFactoryMake, gst, "gst_element_factory_make")
 		purego.RegisterLibFunc(&gstElementSetState, gst, "gst_element_set_state")
@@ -286,9 +295,9 @@ type gstEngine struct {
 	done  sync.WaitGroup
 
 	mu sync.Mutex
-	// ring are the frames copied out of the samples: shown is the one
+	// ring retains the buffers of the samples: shown is the one
 	// Frame last returned, latest the newest, which the next Frame
-	// returns; the goroutine copies into neither. changed tells latest
+	// returns; the goroutine replaces neither. changed tells latest
 	// is not shown yet.
 	ring           [3]gstFrame
 	shown, latest  int
@@ -326,8 +335,9 @@ type gstEngine struct {
 	durationNs int64
 }
 
-// gstFrame is a frame of the ring: NV12 planes in Go memory.
+// gstFrame is a frame of the ring: retained NV12 buffer.
 type gstFrame struct {
+	buf     uintptr
 	surface scene.Surface
 	w, h    int
 }
@@ -457,7 +467,7 @@ func lastSample(sink uintptr) uintptr {
 	return s
 }
 
-// take copies a sample's planes into a frame of the ring, which becomes
+// take retains a sample in a frame of the ring, which becomes
 // the latest, and wakes the window.
 func (e *gstEngine) take(sample uintptr) {
 	buf, caps := gstSampleGetBuffer(sample), gstSampleGetCaps(sample)
@@ -471,7 +481,7 @@ func (e *gstEngine) take(sample uintptr) {
 	}
 	vi := unsafe.Slice((*byte)(cptr(info)), 152)
 	w, h := int(int32(le32(vi[16:]))), int(int32(le32(vi[20:])))
-	rng, matrix := le32(vi[40:]), le32(vi[44:])
+
 	fpsN, fpsD := int32(le32(vi[64:])), int32(le32(vi[68:]))
 	offset := [2]uintptr{uintptr(le64(vi[72:])), uintptr(le64(vi[80:]))}
 	stride := [2]int{int(int32(le32(vi[104:]))), int(int32(le32(vi[108:])))}
@@ -483,17 +493,9 @@ func (e *gstEngine) take(sample uintptr) {
 	if w <= 0 || h <= 0 {
 		return
 	}
-	var mi gstMapInfo
-	if !gstBufferMap(buf, &mi, gstMapRead) {
+	if stride[0] < w || stride[1] < 2*((w+1)/2) {
 		return
 	}
-	defer gstBufferUnmap(buf, &mi)
-	cw, ch := (w+1)/2, (h+1)/2
-	if offset[0]+uintptr(stride[0]*(h-1)+w) > mi.size || offset[1]+uintptr(stride[1]*(ch-1)+2*cw) > mi.size {
-		return
-	}
-	data := unsafe.Slice((*byte)(mi.data), mi.size)
-
 	e.mu.Lock()
 	i := 0
 	for i == e.shown || i == e.latest {
@@ -503,24 +505,39 @@ func (e *gstEngine) take(sample uintptr) {
 	f := &e.ring[i]
 	f.w, f.h = w, h
 	s := &f.surface
-	s.Format = scene.SurfaceNV12
-	s.Matrix = gstMatrix(matrix, h)
-	if rng == 1 { // GST_VIDEO_COLOR_RANGE_0_255
+	// Retain the decoder allocation until this ring slot leaves the display.
+	if f.buf != 0 {
+		gstMiniObjectUnref(f.buf)
+	}
+	f.buf = gstRef(buf)
+	*s = scene.Surface{Format: scene.SurfaceNV12, Matrix: gstMatrix(le32(vi[44:]), h)}
+	if le32(vi[40:]) == 1 {
 		s.Matrix += scene.FullRange
 	}
-	planes := [2]struct{ rowBytes, rows int }{{w, h}, {2 * cw, ch}}
-	for p, pl := range planes {
-		n := pl.rowBytes * pl.rows
-		if cap(s.Planes[p].Pix) < n {
-			s.Planes[p].Pix = make([]byte, n)
+	required := max(offset[0]+uintptr((h-1)*stride[0]+w), offset[1]+uintptr(((h-1)/2)*stride[1]+2*((w+1)/2)))
+	s.MapNV12 = func(use func([2]scene.Plane)) {
+		var mi gstMapInfo
+		if !gstBufferMap(buf, &mi, gstMapRead) {
+			return
 		}
-		dst := s.Planes[p].Pix[:n]
-		for y := range pl.rows {
-			copy(dst[y*pl.rowBytes:][:pl.rowBytes], data[offset[p]+uintptr(y*stride[p]):][:pl.rowBytes])
+		defer gstBufferUnmap(buf, &mi)
+		if required > mi.size {
+			return
 		}
-		s.Planes[p] = scene.Plane{Pix: dst, Stride: pl.rowBytes}
+		data := unsafe.Slice((*byte)(mi.data), mi.size)
+		use([2]scene.Plane{{Pix: data[offset[0]:], Stride: stride[0]}, {Pix: data[offset[1]:], Stride: stride[1]}})
 	}
-
+	if mem := gstPeek(buf, 0); mem != 0 && gstIsDMA(mem) {
+		var base uintptr
+		size := gstSizes(mem, &base, nil)
+		if fd := gstFD(mem); fd >= 0 && required <= size {
+			s.Native = uintptr(fd) + 1
+			for i := range stride {
+				s.DMAOffsets[i] = base + offset[i]
+				s.Planes[i].Stride = stride[i]
+			}
+		}
+	}
 	e.mu.Lock()
 	e.latest, e.changed = i, true
 	e.w, e.h = w, h
@@ -917,6 +934,12 @@ func (e *gstEngine) Close() error {
 	e.mu.Unlock()
 	close(e.quit)
 	e.done.Wait()
+	for i := range e.ring {
+		if b := e.ring[i].buf; b != 0 {
+			gstMiniObjectUnref(b)
+			e.ring[i].buf = 0
+		}
+	}
 	gstElementSetState(e.pipe, gstStateNull)
 	e.free()
 	return nil
