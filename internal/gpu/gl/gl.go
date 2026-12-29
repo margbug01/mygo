@@ -101,6 +101,7 @@ type texture struct {
 	// chroma is the texture of the chroma of a frame of video in NV12,
 	// whose luma tex is (scene.SurfaceNV12), or 0.
 	chroma    uint32
+	imported  bool
 	w, h      int
 	gen, ver  uint64
 	lastFrame uint64
@@ -554,7 +555,7 @@ func (r *Renderer) imageTexture(img *scene.Image) uintptr {
 		return 0
 	}
 	s := img.Surface
-	planes, native := s != nil && s.Format == scene.SurfaceNV12 && s.Planes[1].Pix != nil, s != nil && s.Native != 0
+	planes, native := s != nil && s.Format == scene.SurfaceNV12 && (s.Planes[1].Pix != nil || s.MapNV12 != nil), s != nil && s.Native != 0
 	if (planes || native) && (img.W > r.maxSize || img.H > r.maxSize) {
 		return 0 // a frame of video larger than textures can be
 	} else if planes {
@@ -601,6 +602,8 @@ func (r *Renderer) imageTexture(img *scene.Image) uintptr {
 	return uintptr(t.tex)
 }
 
+var importNV12 func(*scene.Surface, int, int, *texture) bool
+
 // planesTexture uploads the planes of a frame of video in NV12, the luma
 // into the texture it returns and the chroma into the one chromaTexture
 // returns, which the shader converts as it samples them: half the bytes
@@ -615,19 +618,39 @@ func (r *Renderer) planesTexture(img *scene.Image, s *scene.Surface) uintptr {
 		}
 		t = nil
 	}
-	if t == nil {
-		t = &texture{w: img.W, h: img.H, ver: img.Version()}
-		t.tex = newTexture(glR8, glRed, img.W, img.H, s.Planes[0].Pix, s.Planes[0].Stride)
-		t.chroma = newTexture(glRG8, glRG, cw, ch, s.Planes[1].Pix, s.Planes[1].Stride)
+	fresh := t == nil
+	if fresh {
+		t = &texture{w: img.W, h: img.H}
+		t.tex = newTexture(glR8, glRed, img.W, img.H, nil, 0)
+		t.chroma = newTexture(glRG8, glRG, cw, ch, nil, 0)
 		r.images[img.ID()] = t
-	} else if t.ver != img.Version() {
-		glBindTexture(glTexture2D, t.tex)
-		unpack(s.Planes[0].Stride, glR8)
-		glTexSubImage2D(glTexture2D, 0, 0, 0, int32(img.W), int32(img.H), glRed, glUnsignedByte, unsafe.Pointer(&s.Planes[0].Pix[0]))
-		glBindTexture(glTexture2D, t.chroma)
-		unpack(s.Planes[1].Stride, glRG8)
-		glTexSubImage2D(glTexture2D, 0, 0, 0, int32(cw), int32(ch), glRG, glUnsignedByte, unsafe.Pointer(&s.Planes[1].Pix[0]))
-		unpackReset()
+	}
+	if fresh || t.ver != img.Version() {
+		upload := func(planes [2]scene.Plane) {
+			if t.imported {
+				// Detach both EGL images before writing CPU pixels.
+				glDeleteTextures(1, &t.tex)
+				glDeleteTextures(1, &t.chroma)
+				t.tex = newTexture(glR8, glRed, img.W, img.H, planes[0].Pix, planes[0].Stride)
+				t.chroma = newTexture(glRG8, glRG, cw, ch, planes[1].Pix, planes[1].Stride)
+				t.imported = false
+				return
+			}
+			glBindTexture(glTexture2D, t.tex)
+			unpack(planes[0].Stride, glR8)
+			glTexSubImage2D(glTexture2D, 0, 0, 0, int32(img.W), int32(img.H), glRed, glUnsignedByte, unsafe.Pointer(&planes[0].Pix[0]))
+			glBindTexture(glTexture2D, t.chroma)
+			unpack(planes[1].Stride, glRG8)
+			glTexSubImage2D(glTexture2D, 0, 0, 0, int32(cw), int32(ch), glRG, glUnsignedByte, unsafe.Pointer(&planes[1].Pix[0]))
+			unpackReset()
+		}
+		if s.MapNV12 == nil {
+			upload(s.Planes)
+		} else if !s.MapNV12(func() bool {
+			return importNV12 != nil && importNV12(s, img.W, img.H, t)
+		}, upload) {
+			return 0
+		}
 		t.ver = img.Version()
 	}
 	t.lastFrame = r.frame

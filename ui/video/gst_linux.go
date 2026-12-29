@@ -25,8 +25,8 @@ import (
 // (in hardware through VA-API where its plugins are installed), plays the
 // sound and keeps the clock, with an appsink as its video sink taking
 // NV12. The appsink hands each frame over as its time comes, on the clock
-// the sound plays by; a goroutine of the engine's takes it, copies its
-// planes into memory of its own, 1.5 bytes a pixel, and wakes the window,
+// the sound plays by; a goroutine of the engine's takes it, retains a
+// DMA-BUF or copies the planes into Go memory, and wakes the window,
 // whose renderer uploads them as they are and converts them in its
 // shader. Another goroutine reads the pipeline's messages. No GLib
 // callback is made, so nothing of Go runs on GStreamer's threads.
@@ -179,6 +179,16 @@ func loadGStreamer() error {
 			}
 		}()
 		gst, app, video, gobject, glib := libs[0], libs[1], libs[2], libs[3], libs[4]
+		if alloc, err := purego.Dlopen("libgstallocators-1.0.so.0", purego.RTLD_NOW); err == nil {
+			isDMA, _ := purego.Dlsym(alloc, "gst_is_dmabuf_memory")
+			fd, _ := purego.Dlsym(alloc, "gst_dmabuf_memory_get_fd")
+			if isDMA != 0 && fd != 0 {
+				purego.RegisterFunc(&gstIsDMA, isDMA)
+				purego.RegisterFunc(&gstFD, fd)
+				purego.RegisterLibFunc(&gstPeek, gst, "gst_buffer_peek_memory")
+				purego.RegisterLibFunc(&gstSizes, gst, "gst_memory_get_sizes")
+			}
+		}
 		purego.RegisterLibFunc(&gstInit, gst, "gst_init")
 		purego.RegisterLibFunc(&gstElementFactoryMake, gst, "gst_element_factory_make")
 		purego.RegisterLibFunc(&gstElementSetState, gst, "gst_element_set_state")
@@ -294,7 +304,7 @@ type gstEngine struct {
 	dormant atomic.Bool
 
 	mu sync.Mutex
-	// ring are the frames copied out of the samples: shown is the one
+	// ring holds the frames from the samples: shown is the one
 	// Frame last returned, latest the newest, which the next Frame
 	// returns; the goroutine copies into neither. changed tells latest
 	// is not shown yet.
@@ -348,9 +358,93 @@ type gstEngine struct {
 	capsStride [2]int
 }
 
-// gstFrame is a frame of the ring: NV12 planes in Go memory.
+var (
+	gstIsDMA func(uintptr) bool
+	gstFD    func(uintptr) int32
+	gstPeek  func(uintptr, uint32) uintptr
+	gstSizes func(uintptr, *uintptr, *uintptr) uintptr
+)
+
+// Each picture gets a distinct surface. A late snapshot can never acquire
+// the next occupant of the same ring slot.
+type gstDMAFrame struct {
+	surface  scene.Surface
+	mu       sync.Mutex
+	buf      uintptr
+	offset   [2]uintptr
+	required uintptr
+}
+
+func (f *gstFrame) releaseDMA() {
+	d := f.dma
+	if d == nil {
+		return
+	}
+	f.dma = nil
+	d.mu.Lock()
+	buf := d.buf
+	d.buf = 0
+	d.mu.Unlock()
+	gstMiniObjectUnref(buf)
+}
+
+func (d *gstDMAFrame) access(tryImport func() bool, upload func([2]scene.Plane)) bool {
+	d.mu.Lock()
+	if d.buf == 0 {
+		d.mu.Unlock()
+		return false
+	}
+	buf := gstMiniObjectRef(d.buf)
+	d.mu.Unlock()
+	defer gstMiniObjectUnref(buf)
+	if tryImport != nil && tryImport() {
+		return true
+	}
+	var mi gstMapInfo
+	if !gstBufferMap(buf, &mi, gstMapRead) {
+		return false
+	}
+	defer gstBufferUnmap(buf, &mi)
+	if d.required > mi.size {
+		return false
+	}
+	data := unsafe.Slice((*byte)(mi.data), mi.size)
+	planes := d.surface.Planes
+	for i := range planes {
+		planes[i].Pix = data[d.offset[i]:]
+	}
+	upload(planes)
+	return true
+}
+
+func retainDMA(buf uintptr, offset [2]uintptr, stride [2]int, required uintptr) *gstDMAFrame {
+	if gstIsDMA == nil {
+		return nil
+	}
+	mem := gstPeek(buf, 0)
+	if mem == 0 || !gstIsDMA(mem) {
+		return nil
+	}
+	var base uintptr
+	size := gstSizes(mem, &base, nil)
+	fd := gstFD(mem)
+	if fd < 0 || required > size {
+		return nil
+	}
+	d := &gstDMAFrame{buf: gstMiniObjectRef(buf), offset: offset, required: required}
+	d.surface.Native = uintptr(fd) + 1
+	d.surface.MapNV12 = d.access
+	for i := range stride {
+		d.surface.DMAOffsets[i] = base + offset[i]
+		d.surface.Planes[i].Stride = stride[i]
+	}
+	return d
+}
+
+// gstFrame holds copied NV12 planes or a retained DMA-BUF.
 type gstFrame struct {
 	surface scene.Surface
+	dma     *gstDMAFrame
 	w, h    int
 }
 
@@ -487,7 +581,7 @@ func lastSample(sink uintptr) uintptr {
 	return s
 }
 
-// take copies a sample's planes into a frame of the ring, which becomes
+// take puts a sample into a frame of the ring, which becomes
 // the latest, and wakes the window.
 func (e *gstEngine) take(sample uintptr) {
 	buf, caps := gstSampleGetBuffer(sample), gstSampleGetCaps(sample)
@@ -525,17 +619,11 @@ func (e *gstEngine) take(sample uintptr) {
 	if w <= 0 || h <= 0 {
 		return
 	}
-	var mi gstMapInfo
-	if !gstBufferMap(buf, &mi, gstMapRead) {
-		return
-	}
-	defer gstBufferUnmap(buf, &mi)
 	cw, ch := (w+1)/2, (h+1)/2
-	if offset[0]+uintptr(stride[0]*(h-1)+w) > mi.size || offset[1]+uintptr(stride[1]*(ch-1)+2*cw) > mi.size {
+	if stride[0] < w || stride[1] < 2*cw {
 		return
 	}
-	data := unsafe.Slice((*byte)(mi.data), mi.size)
-
+	required := max(offset[0]+uintptr(stride[0]*(h-1)+w), offset[1]+uintptr(stride[1]*(ch-1)+2*cw))
 	e.mu.Lock()
 	i := 0
 	for i == e.shown || i == e.latest {
@@ -545,23 +633,41 @@ func (e *gstEngine) take(sample uintptr) {
 	f := &e.ring[i]
 	f.w, f.h = w, h
 	s := &f.surface
+	f.dma = retainDMA(buf, offset, stride, required)
+	if f.dma != nil {
+		s = &f.dma.surface
+	} else {
+		var mi gstMapInfo
+		if !gstBufferMap(buf, &mi, gstMapRead) {
+			return
+		}
+		defer gstBufferUnmap(buf, &mi)
+		if required > mi.size {
+			return
+		}
+		data := unsafe.Slice((*byte)(mi.data), mi.size)
+		planes := [2]struct{ rowBytes, rows int }{{w, h}, {2 * cw, ch}}
+		for p, pl := range planes {
+			n := pl.rowBytes * pl.rows
+			if cap(s.Planes[p].Pix) < n {
+				s.Planes[p].Pix = make([]byte, n)
+			}
+			dst := s.Planes[p].Pix[:n]
+			copyPlane(dst, data[offset[p]:], pl.rowBytes, stride[p], pl.rows)
+			s.Planes[p] = scene.Plane{Pix: dst, Stride: pl.rowBytes}
+		}
+	}
 	s.Format = scene.SurfaceNV12
 	s.Matrix = gstMatrix(matrix, h)
 	if rng == 1 { // GST_VIDEO_COLOR_RANGE_0_255
 		s.Matrix += scene.FullRange
 	}
-	planes := [2]struct{ rowBytes, rows int }{{w, h}, {2 * cw, ch}}
-	for p, pl := range planes {
-		n := pl.rowBytes * pl.rows
-		if cap(s.Planes[p].Pix) < n {
-			s.Planes[p].Pix = make([]byte, n)
-		}
-		dst := s.Planes[p].Pix[:n]
-		copyPlane(dst, data[offset[p]:], pl.rowBytes, stride[p], pl.rows)
-		s.Planes[p] = scene.Plane{Pix: dst, Stride: pl.rowBytes}
+	e.mu.Lock()
+	// Only the displayed and newest pictures may hold decoder buffers.
+	if e.latest >= 0 && e.latest != e.shown {
+		e.ring[e.latest].releaseDMA()
 	}
 
-	e.mu.Lock()
 	e.latest, e.changed = i, true
 	if e.waitsSince.IsZero() {
 		e.waitsSince = time.Now()
@@ -871,13 +977,19 @@ func (e *gstEngine) Frame(time.Time) (media.Picture, bool, bool) {
 	defer e.mu.Unlock()
 	e.waitsSince = time.Time{}
 	e.dormant.Store(false)
-	if e.latest < 0 {
+	if e.closed || e.latest < 0 {
 		return media.Picture{}, false, false
+	}
+	if e.shown >= 0 && e.shown != e.latest {
+		e.ring[e.shown].releaseDMA()
 	}
 	changed := e.changed
 	e.shown, e.changed = e.latest, false
 	f := &e.ring[e.shown]
 	s := &f.surface
+	if f.dma != nil {
+		s = &f.dma.surface
+	}
 	w, h := f.w, f.h
 	return media.Picture{Surface: s, W: w, H: h, RGBA: func(dst []byte) []byte { return s.RGBA(dst, w, h) }}, changed, true
 }
@@ -1034,6 +1146,9 @@ func (e *gstEngine) Close() error {
 	}
 	close(e.quit)
 	e.done.Wait()
+	for i := range e.ring {
+		e.ring[i].releaseDMA()
+	}
 	gstElementSetState(e.pipe, gstStateNull)
 	e.free()
 	return nil
